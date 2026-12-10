@@ -7,10 +7,11 @@ import org.junit.Test
 class RoutingTest {
     private val routing = RoutingHarness()
 
-    @Test fun `both mirrors and their www aliases work with either selected mirror`() {
-        val mirrors = listOf("comix.to", "www.comix.to", "comix.ws", "www.comix.ws")
+    @Test fun `current and legacy title links work with either selected mirror`() {
+        val mirrors = listOf("comix.li", "www.comix.li", "comix.ws", "www.comix.ws")
+        val linkHosts = mirrors + listOf("comix.to", "www.comix.to")
         mirrors.forEach { selected ->
-            mirrors.forEach { host ->
+            linkHosts.forEach { host ->
                 assertTrue("$host with $selected selected", routing.acceptsHost(host, selected))
             }
         }
@@ -18,7 +19,7 @@ class RoutingTest {
 
     @Test fun `the selected host is retained if another mirror is configured`() {
         listOf("mirror.example", "www.mirror.example").forEach { selected ->
-            listOf("mirror.example", "www.mirror.example", "comix.to", "comix.ws").forEach { host ->
+            listOf("mirror.example", "www.mirror.example", "comix.li", "comix.to", "comix.ws").forEach { host ->
                 assertTrue("$host with $selected selected", routing.acceptsHost(host, selected))
             }
         }
@@ -26,10 +27,10 @@ class RoutingTest {
 
     @Test fun `unrelated hosts and lookalikes are rejected`() {
         val rejected = listOf(
-            "evilcomix.to", "comix.to.evil", "comix.ws.evil", "api.comix.to",
+            "evilcomix.to", "comix.to.evil", "comix.ws.evil", "api.comix.to", "comix.li.evil", "evilcomix.li",
             "www.www.comix.to", "other.example", "", "comix.to.",
         )
-        listOf("comix.to", "comix.ws").forEach { selected ->
+        listOf("comix.li", "comix.ws").forEach { selected ->
             rejected.forEach { host ->
                 assertFalse("$host with $selected selected", routing.acceptsHost(host, selected))
             }

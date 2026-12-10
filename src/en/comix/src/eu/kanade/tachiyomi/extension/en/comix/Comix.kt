@@ -228,7 +228,7 @@ abstract class Comix :
                         const shouldCaptureUrl = rawUrl => {
                             try {
                                 const url = new URL(rawUrl || '', window.location.origin);
-                                if (url.pathname !== '/api/v1/manga') return false;
+                                if (url.origin !== window.location.origin || url.pathname !== '/api/v1/manga') return false;
                                 if (!expectedKeyword) return true;
                                 // The browse page uses q, but its manga API still sends keyword.
                                 return url.searchParams.get('keyword') === expectedKeyword;
@@ -243,7 +243,7 @@ abstract class Comix :
                                 return originalFetch.apply(this, arguments).then(response => {
                                     try {
                                         const url = response && response.url || '';
-                                        if (shouldCaptureUrl(url)) {
+                                        if (response.ok && shouldCaptureUrl(url)) {
                                             response.clone().text().then(captureText).catch(() => {});
                                         }
                                     } catch (e) {}
@@ -261,7 +261,16 @@ abstract class Comix :
                         XMLHttpRequest.prototype.send = function () {
                             this.addEventListener('load', function () {
                                 try {
-                                    if (shouldCaptureUrl(this.__comixBrowseUrl)) {
+                                    if (this.status < 200 || this.status >= 300 || !shouldCaptureUrl(this.__comixBrowseUrl)) return;
+                                    if (this.responseType === 'json') {
+                                        capture(this.response, true);
+                                    } else if (this.responseType === 'arraybuffer') {
+                                        // The site now reads browse JSON as bytes.
+                                        const type = this.getResponseHeader('content-type')?.toLowerCase();
+                                        if (type?.startsWith('application/json')) {
+                                            captureText(new TextDecoder().decode(this.response));
+                                        }
+                                    } else if (!this.responseType || this.responseType === 'text') {
                                         captureText(this.responseText);
                                     }
                                 } catch (e) {}
@@ -730,6 +739,8 @@ abstract class Comix :
                 }
                 val allowed = requestUrl.host == baseUrlHost ||
                     requestUrl.host.endsWith(".$baseUrlHost") ||
+                    requestUrl.host == "comix.li" ||
+                    requestUrl.host.endsWith(".comix.li") ||
                     requestUrl.host == "comix.to" ||
                     requestUrl.host.endsWith(".comix.to") ||
                     requestUrl.host == "comix.ws" ||
@@ -777,10 +788,11 @@ abstract class Comix :
                 try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                 window.$passPayloadName = payload => window.$bridgeName.post(payload);
                 window.$rejectName = message => window.$errorBridgeName.post(message);
+                ${captureScript.orEmpty()}
                 ${pageScript(passPayloadName, rejectName, progressName)}
                 })();
             """.trimIndent()
-            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin))
+            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
             loadUrl(url)
         }
     }
@@ -794,7 +806,7 @@ abstract class Comix :
     private fun isComixHost(host: String, selectedHost: String): Boolean {
         val normalizedHost = host.removePrefix("www.")
         return normalizedHost == selectedHost.removePrefix("www.") ||
-            normalizedHost == "comix.to" || normalizedHost == "comix.ws"
+            normalizedHost == "comix.li" || normalizedHost == "comix.to" || normalizedHost == "comix.ws"
     }
 
     private fun isHtmlRequest(headers: Map<String, String>?): Boolean = headers.orEmpty().any { (name, value) ->

@@ -1,2 +1,2 @@
-bf28ffd8ebab767cbf5653f80653ebdb0bd10c72e013eee8bd4467c6223d22f9  tachiyomi-en.comix-v1.6.69.apk
-e51e9573bad80bffd05ff309a5c7e14954e0c2a282ba276bbef6dc8e3abba4ad  tachiyomi-en.comix-v1.6.69.jar
+02312d15c0192b67052a045557d9ae8a84378abd7ff8d3efca9dd0be675ba0cc  tachiyomi-en.comix-v1.6.70.apk
+c93652465540f19b076c06f2055a7d9d955caab814729f23b282500e1184a47a  tachiyomi-en.comix-v1.6.70.jar

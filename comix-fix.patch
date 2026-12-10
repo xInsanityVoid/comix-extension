@@ -1,5 +1,5 @@
 diff --git a/src/en/comix/assets/chapter_list.js b/src/en/comix/assets/chapter_list.js
-index d7dad967..be794fb1 100644
+index d7dad967..6f2955f1 100644
 --- a/src/en/comix/assets/chapter_list.js
 +++ b/src/en/comix/assets/chapter_list.js
 @@ -1,10 +1,6 @@
@@ -10,55 +10,35 @@ index d7dad967..be794fb1 100644
 -    const SECTION_TIMEOUT_MS = 60000;
 -    const MAX_TAPS = 3;
 -    const MAX_SWIPES = 15;
-+// Chapter lists through the site's JavaScript pagination API, without native touch events.
++// Read chapter lists using the same site GET client as the chapter reader.
 +(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null) => {
 +    const PAGE_SIZE = 100;
      const known = new Set(knownIds);
      const chapters = [];
      const isChapter = (item) => item &&
-@@ -15,34 +11,84 @@
-     // The site's method: two arguments with an object default for the second, items mapped through
-     // a named mapper, the params forwarded to the GET helper
-     const isChapterMethod = (value) => {
+@@ -12,37 +8,9 @@
+         typeof item.number === "number" &&
+         typeof item.url === "string" &&
+         item.url.includes(chapterPath);
+-    // The site's method: two arguments with an object default for the second, items mapped through
+-    // a named mapper, the params forwarded to the GET helper
+-    const isChapterMethod = (value) => {
 -        const source = typeof value === "function" && String(value);
-+        const source = typeof value === "function" && String(value).replace(/^async["']([\w$]+)["']/, "async $1");
-         return !!source &&
-             /^(?:async [\w$]+ ?|async ?|[\w$]+ ?)?\([\w$]+,[\w$]+=\{\}\)(?:=>|\{)/.test(source) &&
+-        return !!source &&
+-            /^(?:async [\w$]+ ?|async ?|[\w$]+ ?)?\([\w$]+,[\w$]+=\{\}\)(?:=>|\{)/.test(source) &&
 -            source.includes(".items.map(") &&
 -            source.includes(".meta") &&
 -            source.includes("{params:") &&
 -            !/\.items\.map\([\w$]+=>/.test(source);
-+            ((source.includes(".items.map(") && source.includes(".meta") &&
-+                source.includes("{params:") && !/\.items\.map\([\w$]+=>/.test(source)) ||
-+                /\{"items":[\w$]+,"meta":[\w$]+\}=[\w$]+/.test(source) ||
-+                // New builds share the list mapper instead of spelling out items/meta here.
-+                /^async [\w$]+\(([\w$]+),([\w$]+)=\{\}\)\{const ([\w$]+)=[\w$]+,([\w$]+)=[\w$]+\.[\w$]+\.[\w$]+\(\1\);[\w$]+\(\4,\2\[\3\(\d+\)\]\);const ([\w$]+)=\{\};return \5\[(?:[\w$]+|\3\(\d+\))\]=\2,function\(([\w$]+)\)\{return [\w$]+\(\6,[\w$]+\)\}\(await ([\w$]+)\.([\w$]+)\(\4,\5\)\)\}$/.test(source));
-     };
-+    // The site's exported activity callback records the timestamp used by its pagination client.
-+    // Resolve its source shape, since export names change with each site build.
-+    const isActivityCallback = (value) => typeof value === "function" &&
-+        /^function(?: [\w$]+)?\(\)\{[\w$]+=Date(?:\.now|\[[\w$]+\(\d+\)\])\(\);?\}$/.test(String(value));
-     // The walk reads the raw pages the helper returns to the site's own code
-     const findChaptersApi = siteApi((members, isGet) => {
+-    };
+-    // The walk reads the raw pages the helper returns to the site's own code
+-    const findChaptersApi = siteApi((members, isGet) => {
 -        const method = members.map((member) => member.value).find(isChapterMethod);
 -        const target = members.find((member) => isGet(member.value));
 -        if (!method || !target) return null;
-+        const uniqueMembers = (test) => members.filter((member) => test(member.value)).filter(
-+            (member, index, matches) => matches.findIndex((other) => other.owner === member.owner && other.key === member.key) === index,
-+        );
-+        const targets = uniqueMembers(isGet);
-+        const candidates = uniqueMembers(isChapterMethod).filter((member) => {
-+            const sharedGet = String(member.value).match(/\(await [\w$]+\.([\w$]+)\([\w$]+,[\w$]+\)\)\}$/);
-+            return !sharedGet || targets.some((target) => target.key === sharedGet[1]);
-+        });
-+        const callbacks = [...new Set(members.map((member) => member.value).filter(isActivityCallback))];
-+        if (!candidates.length || !targets.length || callbacks.length !== 1) return null;
-+        const activity = callbacks[0];
-         const records = [];
+-        const records = [];
 -        const original = target.value;
-+        let probing = false;
-+        let probeRecords = [];
-         const isChapterList = (url) => /^\/manga\/[^/]+\/chapters$/.test(String(url));
+-        const isChapterList = (url) => /^\/manga\/[^/]+\/chapters$/.test(String(url));
 -        target.owner[target.key] = async (url, config) => {
 -            const params = config && config.params;
 -            try {
@@ -68,59 +48,16 @@ index d7dad967..be794fb1 100644
 -            } catch (error) {
 -                if (isChapterList(url)) records.push({ params, error });
 -                throw error;
-+        for (const target of targets) {
-+            const original = target.value;
-+            const intercepted = async (url, config) => {
-+                const params = config && config.params;
-+                // Identify the read method locally. Other site requests still use the original GET.
-+                if (probing) {
-+                    probeRecords.push({ url: String(url), params });
-+                    throw new Error("Chapter method probe");
-+                }
-+                try {
-+                    const result = await original.call(target.owner, url, config);
-+                    if (isChapterList(url)) records.push({ url, params, result });
-+                    return result;
-+                } catch (error) {
-+                    if (isChapterList(url)) records.push({ url, params, error });
-+                    throw error;
-+                }
-+            };
-+            if (!Reflect.set(target.owner, target.key, intercepted)) {
-+                throw new Error("Could not intercept the site's chapter API");
-+            }
-+        }
-+        const selectMethod = async () => {
-+            const matches = [];
-+            for (const candidate of candidates) {
-+                const params = { page: 1, limit: PAGE_SIZE, order: { created_at: "desc" } };
-+                const expectedParams = JSON.stringify(params);
-+                probeRecords = [];
-+                try {
-+                    // These method shapes call GET before their first await. Only that synchronous
-+                    // prefix is intercepted, so background requests cannot be mistaken for probes.
-+                    let pending;
-+                    probing = true;
-+                    try { pending = candidate.value(mangaId, params); }
-+                    finally { probing = false; }
-+                    await pending;
-+                } catch (e) {
-+                    // The GET wrapper stops the probe before any network request or mapping.
-+                } finally {
-+                    probing = false;
-+                }
-+                if (probeRecords.length === 1 && probeRecords[0].url === `/manga/${mangaId}/chapters` &&
-+                    probeRecords[0].params === params && JSON.stringify(params) === expectedParams) matches.push(candidate.value);
-             }
-+            if (matches.length !== 1) throw new Error("Could not identify the site's manga chapters API");
-+            return matches[0];
-         };
+-            }
+-        };
 -        return { method, records };
-+        return { selectMethod, records, activity };
++    const findGet = siteApi((members, isGet) => {
++        const member = members.find((member) => isGet(member.value));
++        return member ? member.value.bind(member.owner) : null;
      });
      // The detail lives in the same document, so the caller reads the manga from this one load
      const queries = () => {
-@@ -51,117 +97,24 @@
+@@ -51,139 +19,36 @@
      };
      const finish = (complete, error) => pass(JSON.stringify({ chapters, complete, error, queries: queries() }));
      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -223,45 +160,72 @@ index d7dad967..be794fb1 100644
 -        throw new Error("Couldn't tap the chapter list");
 -    };
 -
-+    let requested = false;
-     const readPage = async (api, page) => {
+-    const readPage = async (api, page) => {
 -        await tapSection();
+-        const before = api.records.length;
++    let requested = false;
++    const readPage = async (get, page) => {
 +        // Keep pacing in JavaScript too: not every host intercepts WebView requests.
 +        if (requested) await sleep(2500 + Math.random() * 2500);
 +        requested = true;
 +        progress();
-+        api.activity();
-         const before = api.records.length;
++        let result;
          try {
 -            await api.method(mangaId, { page, limit: 20, order: { created_at: "desc" } });
-+            await api.method(mangaId, { page, limit: PAGE_SIZE, order: { created_at: "desc" } });
-         } catch (e) {
-             // The failed request is recorded; its error carries the status
-         }
-         // The method's return has key names that change every build; the raw page the helper hands
-         // it does not. The records can also hold the site's own requests, so ours is matched by params
-         const record = api.records.slice(before).find(
+-        } catch (e) {
+-            // The failed request is recorded; its error carries the status
+-        }
+-        // The method's return has key names that change every build; the raw page the helper hands
+-        // it does not. The records can also hold the site's own requests, so ours is matched by params
+-        const record = api.records.slice(before).find(
 -            (record) => record.params && record.params.page === page && record.params.order &&
-+            (record) => record.url === `/manga/${mangaId}/chapters` &&
-+                record.params && record.params.page === page && record.params.limit === PAGE_SIZE && record.params.order &&
-                 record.params.order.created_at === "desc",
-         );
-         if (!record) throw new Error(`Chapter page ${page} didn't come back`);
-@@ -183,7 +136,7 @@
+-                record.params.order.created_at === "desc",
+-        );
+-        if (!record) throw new Error(`Chapter page ${page} didn't come back`);
+-        if (record.error) {
+-            const status = record.error && record.error.response && record.error.response.status;
+-            throw new Error(status === 502
+-                ? `Comix blocked chapter page ${page} (HTTP 502). Try again later, or change the user agent in Advanced settings`
+-                : `Chapter page ${page} failed: ${status ? `HTTP ${status}` : record.error && record.error.message || record.error}`);
++            result = await get(`/manga/${encodeURIComponent(mangaId)}/chapters`, {
++                params: { page, limit: PAGE_SIZE, order: { created_at: "desc" } },
++            });
++        } catch (error) {
++            const status = error?.response?.status;
++            if (status === 403) {
++                throw new Error("Comix returned HTTP 403. Open the title in WebView, complete any verification, and retry.");
++            }
++            throw new Error(`Chapter page ${page} failed: ${status ? `HTTP ${status}` : error?.message || error}`);
+         }
+-        const items = record.result && record.result.items;
+-        const meta = record.result && record.result.meta;
++        const items = result?.items;
++        const meta = result?.meta;
+         if (!Array.isArray(items) || !items.every(isChapter) || !meta ||
+-            typeof meta.lastPage !== "number" || typeof meta.total !== "number") {
++            meta.page !== page || !Number.isInteger(meta.lastPage) || !Number.isInteger(meta.total)) {
+             throw new Error(`Chapter page ${page} came back in a shape the extension doesn't recognise`);
+         }
+-        return record.result;
++        return result;
+     };
+ 
      const walk = async () => {
-         const api = await findChaptersApi();
-         if (!api) return finish(false, "Could not find the site's chapters API");
+-        const api = await findChaptersApi();
+-        if (!api) return finish(false, "Could not find the site's chapters API");
 -        await waitForSection();
-+        api.method = await api.selectMethod();
++        const get = await findGet();
++        if (!get) return finish(false, "Could not load the site's chapter request client");
          const ids = new Set();
          let meta;
          let removed = false;
-@@ -193,11 +146,42 @@
+@@ -193,25 +58,58 @@
              if (meta && result.meta.total < meta.total) removed = true;
              meta = result.meta;
          };
 -        for (let page = 1; ; page++) {
-+        const first = await readPage(api, 1);
+-            const result = await readPage(api, page);
++        const first = await readPage(get, 1);
 +        add(first);
 +        if (first.items.some((item) => known.has(item.id))) return finish(true);
 +
@@ -291,7 +255,7 @@ index d7dad967..be794fb1 100644
 +        };
 +        save(nextPage);
 +        for (let page = nextPage; page <= Math.min(meta.lastPage, maxPages); page++) {
-             const result = await readPage(api, page);
++            const result = await readPage(get, page);
              add(result);
              if (result.items.some((item) => known.has(item.id))) return finish(true);
 -            if (page >= Math.min(meta.lastPage, maxPages)) break;
@@ -301,7 +265,17 @@ index d7dad967..be794fb1 100644
          }
          // Chapters uploaded during the walk, from the top of the list
          for (let page = 1; ids.size < meta.total && page <= Math.min(meta.lastPage, maxPages); page++) {
-@@ -212,6 +196,7 @@
+-            const result = await readPage(api, page);
++            const result = await readPage(get, page);
+             const overlaps = result.items.some((item) => ids.has(item.id));
+             add(result);
+             if (overlaps) break;
+         }
+         // A chapter removed during the walk moves the rest up a page boundary, skipping one
+         if (removed) return finish(false, "Chapters were removed on the site during the refresh");
+-        return finish(ids.size === meta.total, `Got ${ids.size} of ${meta.total} chapters`);
++        if (ids.size !== meta.total) return finish(false, `Got ${ids.size} of ${meta.total} chapters`);
++        return finish(true);
      };
  
      const start = () => walk().catch((e) => finish(false, e && e.message || String(e)));
@@ -624,7 +598,7 @@ index c9cbd865..05268fef 100644
  
      const start = () => read().catch((e) => {
 diff --git a/src/en/comix/build.gradle.kts b/src/en/comix/build.gradle.kts
-index 523b26a1..50ca0cf5 100644
+index 523b26a1..d6665376 100644
 --- a/src/en/comix/build.gradle.kts
 +++ b/src/en/comix/build.gradle.kts
 @@ -6,7 +6,7 @@ plugins {
@@ -632,10 +606,27 @@ index 523b26a1..50ca0cf5 100644
  keiyoushi {
      name = "Comix"
 -    versionCode = 54
-+    versionCode = 69
++    versionCode = 70
      contentWarning = ContentWarning.MIXED
      libVersion = "1.6"
  
+@@ -14,13 +14,15 @@ keiyoushi {
+         lang = "en"
+         baseUrl {
+             mirrors(
+-                "https://comix.to",
++                "https://comix.li",
+                 "https://comix.ws",
+             )
+         }
+     }
+ 
+     deeplink {
++        host("comix.li")
++        host("www.comix.li")
+         host("comix.to")
+         host("www.comix.to")
+         host("comix.ws")
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ChapterListMemo.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ChapterListMemo.kt
 new file mode 100644
 index 00000000..3f1d204a
@@ -659,7 +650,7 @@ index 00000000..3f1d204a
 +    .maxByOrNull { it.chapter_number }
 +    ?.memo
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-index b9bc9c66..010fba94 100644
+index b9bc9c66..1d77765b 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
 @@ -23,7 +23,6 @@ import keiyoushi.utils.booleanOrNull
@@ -722,13 +713,40 @@ index b9bc9c66..010fba94 100644
                              try {
                                  const url = new URL(rawUrl || '', window.location.origin);
 -                                if (!url.pathname.includes('/api/v1/manga')) return false;
-+                                if (url.pathname !== '/api/v1/manga') return false;
++                                if (url.origin !== window.location.origin || url.pathname !== '/api/v1/manga') return false;
                                  if (!expectedKeyword) return true;
 +                                // The browse page uses q, but its manga API still sends keyword.
                                  return url.searchParams.get('keyword') === expectedKeyword;
                              } catch (e) {
                                  return false;
-@@ -311,7 +285,7 @@ abstract class Comix :
+@@ -269,7 +243,7 @@ abstract class Comix :
+                                 return originalFetch.apply(this, arguments).then(response => {
+                                     try {
+                                         const url = response && response.url || '';
+-                                        if (shouldCaptureUrl(url)) {
++                                        if (response.ok && shouldCaptureUrl(url)) {
+                                             response.clone().text().then(captureText).catch(() => {});
+                                         }
+                                     } catch (e) {}
+@@ -287,7 +261,16 @@ abstract class Comix :
+                         XMLHttpRequest.prototype.send = function () {
+                             this.addEventListener('load', function () {
+                                 try {
+-                                    if (shouldCaptureUrl(this.__comixBrowseUrl)) {
++                                    if (this.status < 200 || this.status >= 300 || !shouldCaptureUrl(this.__comixBrowseUrl)) return;
++                                    if (this.responseType === 'json') {
++                                        capture(this.response, true);
++                                    } else if (this.responseType === 'arraybuffer') {
++                                        // The site now reads browse JSON as bytes.
++                                        const type = this.getResponseHeader('content-type')?.toLowerCase();
++                                        if (type?.startsWith('application/json')) {
++                                            captureText(new TextDecoder().decode(this.response));
++                                        }
++                                    } else if (!this.responseType || this.responseType === 'text') {
+                                         captureText(this.responseText);
+                                     }
+                                 } catch (e) {}
+@@ -311,7 +294,7 @@ abstract class Comix :
          ).parseAs<SearchResponse>()
  
          val mangaList = searchResponse.result.items.map {
@@ -737,7 +755,7 @@ index b9bc9c66..010fba94 100644
          }
          return MangasPage(mangaList, searchResponse.result.hasNextPage())
      }
-@@ -319,7 +293,7 @@ abstract class Comix :
+@@ -319,7 +302,7 @@ abstract class Comix :
      override suspend fun getLatestUpdates(page: Int): MangasPage {
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
@@ -746,7 +764,7 @@ index b9bc9c66..010fba94 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -327,6 +301,7 @@ abstract class Comix :
+@@ -327,6 +310,7 @@ abstract class Comix :
      }
  
      override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -754,7 +772,7 @@ index b9bc9c66..010fba94 100644
          val authorIds = filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state
              ?.let { resolveTagIdsForNames("author", it) }
              .orEmpty()
-@@ -341,23 +316,24 @@ abstract class Comix :
+@@ -341,23 +325,24 @@ abstract class Comix :
          val url = baseUrl.toHttpUrl().newBuilder()
              .addPathSegment("browse")
              .apply {
@@ -787,7 +805,7 @@ index b9bc9c66..010fba94 100644
  
                  addQueryParameter("page", page.toString())
              }.build()
-@@ -366,7 +342,7 @@ abstract class Comix :
+@@ -366,7 +351,7 @@ abstract class Comix :
      }
  
      override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -796,7 +814,7 @@ index b9bc9c66..010fba94 100644
          if (url.pathSegments.size < 2 || url.pathSegments[0] != "title") return null
  
          val mangaSlug = url.pathSegments[1]
-@@ -409,7 +385,7 @@ abstract class Comix :
+@@ -409,7 +394,7 @@ abstract class Comix :
                  "${JSONObject.quote(type)}, ${JSONObject.quote(name)}, " +
                  "window.$passPayloadName, window.$rejectName);"
          }
@@ -805,7 +823,7 @@ index b9bc9c66..010fba94 100644
          synchronized(tagIdCache) { tagIdCache[cacheKey] = ids }
          return ids
      }
-@@ -430,24 +406,22 @@ abstract class Comix :
+@@ -430,24 +415,22 @@ abstract class Comix :
          val scanlatorBlacklist = preferences.scanlatorBlacklist()
          val blacklistSignature = scanlatorBlacklist.sorted().joinToString(",")
          // List settings live on the newest chapter; browse and search results replace a non-library entry's memo
@@ -839,7 +857,7 @@ index b9bc9c66..010fba94 100644
              // Site dates are relative ("2w ago"), so keep the date a chapter was first stored with
              val knownDates = chapters.mapNotNull { chapter ->
                  chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
-@@ -455,19 +429,19 @@ abstract class Comix :
+@@ -455,19 +438,19 @@ abstract class Comix :
              val mangaSlug = manga.url.removePrefix("/")
              val fetchStartedAt = System.currentTimeMillis()
              val chapterList = getWebViewChapterList(manga, knownIds)
@@ -864,7 +882,7 @@ index b9bc9c66..010fba94 100644
              selectChapters(candidates, deduplicateChapters, scanlatorBlacklist).also { selected ->
                  selected.firstOrNull()?.apply {
                      memo = buildJsonObject {
-@@ -475,7 +449,8 @@ abstract class Comix :
+@@ -475,7 +458,8 @@ abstract class Comix :
                          put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
                          put(CHAPTER_LIST_BLACKLIST_MEMO, blacklistSignature)
                          put(CHAPTER_LIST_COMPLETE_MEMO, chapterList.complete)
@@ -874,7 +892,7 @@ index b9bc9c66..010fba94 100644
                      }
                  }
              }
-@@ -484,7 +459,6 @@ abstract class Comix :
+@@ -484,7 +468,6 @@ abstract class Comix :
          }
          val walked = walkedQueries
          val detail = when {
@@ -882,7 +900,7 @@ index b9bc9c66..010fba94 100644
              !fetchDetails -> null
              walked != null -> walked.mangaDetail()
              else -> getQueries().mangaDetail()
-@@ -506,6 +480,8 @@ abstract class Comix :
+@@ -506,6 +489,8 @@ abstract class Comix :
              buildScript = { passPayloadName ->
                  """
                  (function () {
@@ -891,7 +909,7 @@ index b9bc9c66..010fba94 100644
                      const raw = document.querySelector('script#initial-data')?.textContent;
                      if (raw) window.$passPayloadName(raw);
                  })();
-@@ -533,6 +509,7 @@ abstract class Comix :
+@@ -533,6 +518,7 @@ abstract class Comix :
      }
  
      private fun parseMangaDetails(detail: Manga): SManga = detail.toSManga(
@@ -899,7 +917,7 @@ index b9bc9c66..010fba94 100644
          preferences.posterQuality(),
          preferences.alternativeNamesInDescription(),
          preferences.scorePosition(),
-@@ -552,7 +529,7 @@ abstract class Comix :
+@@ -552,7 +538,7 @@ abstract class Comix :
              ?: return emptyList()
  
          return related.parseAs<SearchResponse.Items>().items.map {
@@ -908,7 +926,7 @@ index b9bc9c66..010fba94 100644
          }
      }
  
-@@ -570,14 +547,49 @@ abstract class Comix :
+@@ -570,14 +556,49 @@ abstract class Comix :
          knownIds: List<Int>,
      ): ChapterList {
          val mangaId = manga.url.removePrefix("/").substringBefore('-')
@@ -960,7 +978,7 @@ index b9bc9c66..010fba94 100644
      private fun selectChapters(
          allChapters: List<SChapter>,
          shouldDeduplicate: Boolean,
-@@ -684,13 +696,13 @@ abstract class Comix :
+@@ -684,13 +705,13 @@ abstract class Comix :
          url: String,
          isDataRequest: ((HttpUrl) -> Boolean)? = null,
          buildScript: ((passPayloadName: String) -> String)? = null,
@@ -977,7 +995,7 @@ index b9bc9c66..010fba94 100644
          return runWebView(timeout = Duration.INFINITE) {
              userAgent = headers["User-Agent"].orEmpty()
              blockImages = true
-@@ -701,7 +713,7 @@ abstract class Comix :
+@@ -701,7 +722,7 @@ abstract class Comix :
                      ?: return@interceptRequest emptyResponse
                  if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
                  // The solver's own request for this path reads the site's page
@@ -986,7 +1004,16 @@ index b9bc9c66..010fba94 100644
                  if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad) {
                      if (!preferences.solveCaptchas()) {
                          reject(Exception("Open in WebView to solve the captcha, or turn on \"Solve captchas\" in extension settings"))
-@@ -728,15 +740,12 @@ abstract class Comix :
+@@ -718,6 +739,8 @@ abstract class Comix :
+                 }
+                 val allowed = requestUrl.host == baseUrlHost ||
+                     requestUrl.host.endsWith(".$baseUrlHost") ||
++                    requestUrl.host == "comix.li" ||
++                    requestUrl.host.endsWith(".comix.li") ||
+                     requestUrl.host == "comix.to" ||
+                     requestUrl.host.endsWith(".comix.to") ||
+                     requestUrl.host == "comix.ws" ||
+@@ -728,15 +751,12 @@ abstract class Comix :
  
              jsBridge(bridgeName) { resolve(it) }
              jsBridge(errorBridgeName) { reject(Exception(it)) }
@@ -1007,24 +1034,29 @@ index b9bc9c66..010fba94 100644
              // Refuse the site's first-tap ad window
              withNativeWebView { it.settings.setSupportMultipleWindows(true) }
  
-@@ -768,8 +777,7 @@ abstract class Comix :
+@@ -768,11 +788,11 @@ abstract class Comix :
                  try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                  window.$passPayloadName = payload => window.$bridgeName.post(payload);
                  window.$rejectName = message => window.$errorBridgeName.post(message);
 -                window.$touchName = points => window.$touchBridgeName.postMessage(points.join(","));
 -                ${pageScript(passPayloadName, rejectName, touchName)}
++                ${captureScript.orEmpty()}
 +                ${pageScript(passPayloadName, rejectName, progressName)}
                  })();
              """.trimIndent()
-             injectAtDocumentStart(bootstrapScript, setOf(siteOrigin))
-@@ -783,6 +791,16 @@ abstract class Comix :
+-            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin))
++            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
+             loadUrl(url)
+         }
+     }
+@@ -783,6 +803,16 @@ abstract class Comix :
  
      private fun asset(name: String) = javaClass.getResource("/assets/$name")!!.readText()
  
 +    private fun isComixHost(host: String, selectedHost: String): Boolean {
 +        val normalizedHost = host.removePrefix("www.")
 +        return normalizedHost == selectedHost.removePrefix("www.") ||
-+            normalizedHost == "comix.to" || normalizedHost == "comix.ws"
++            normalizedHost == "comix.li" || normalizedHost == "comix.to" || normalizedHost == "comix.ws"
 +    }
 +
 +    private fun isHtmlRequest(headers: Map<String, String>?): Boolean = headers.orEmpty().any { (name, value) ->
@@ -1034,7 +1066,7 @@ index b9bc9c66..010fba94 100644
      private fun HttpUrl.isChapterPagesRequest(): Boolean = pathSegments.size == 4 &&
          pathSegments[0] == "api" &&
          pathSegments[1] == "v1" &&
-@@ -844,7 +862,7 @@ abstract class Comix :
+@@ -844,7 +874,7 @@ abstract class Comix :
          MultiSelectListPreference(screen.context).apply {
              key = PREF_DEFAULT_DEMOGRAPHICS
              title = "Default demographics"
@@ -1043,7 +1075,7 @@ index b9bc9c66..010fba94 100644
                  "results. The Demographic filter in search overrides this."
              entries = Filters.getDemographics().map { it.first }.toTypedArray()
              entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
-@@ -941,7 +959,7 @@ abstract class Comix :
+@@ -941,7 +971,7 @@ abstract class Comix :
  
      private fun SharedPreferences.defaultDemographics(): Set<String> {
          val all = Filters.getDemographics().map { it.second }.toSet()
@@ -1052,7 +1084,7 @@ index b9bc9c66..010fba94 100644
      }
  
      private fun SharedPreferences.blockedGenres(): Set<String> = getStringSet(PREF_BLOCKED_GENRES, emptySet()) ?: emptySet()
-@@ -976,10 +994,14 @@ abstract class Comix :
+@@ -976,10 +1006,14 @@ abstract class Comix :
  
          private const val DEFAULT_CONTENT_RATING = "suggestive"
          private const val WEBVIEW_TIMEOUT_SECONDS = 120L

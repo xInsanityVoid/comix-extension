@@ -1,16 +1,16 @@
 # COMIX extension fix
 
-Independent build of [Keiyoushi's COMIX extension](https://github.com/keiyoushi/extensions-source/tree/ff521c17bb3e503c01e658e8fac00b60a95829f3/src/en/comix), version **1.6.69**, build **106069**.
+Independent build of [Keiyoushi's COMIX extension](https://github.com/keiyoushi/extensions-source/tree/ff521c17bb3e503c01e658e8fac00b60a95829f3/src/en/comix), version **1.6.70**, build **106070**.
 
-Updates COMIX search, sorting, and filters to use the site's current browse URL format. Title searches default to relevance when the reader supplies no sort filter.
+Restores chapter refresh and switches the default COMIX mirror to comix.li. Existing library entries and old COMIX links work with the new domain.
 
 ## Install or update
 
-Refresh your reader's existing extension repository and update COMIX to **1.6.69**.
+Refresh your reader's existing extension repository and update COMIX to **1.6.70**.
 
-- [Release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.69)
-- [Android APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.69/tachiyomi-en.comix-v1.6.69.apk)
-- [Extension JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.69/tachiyomi-en.comix-v1.6.69.jar)
+- [Release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.70)
+- [Android APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.70/tachiyomi-en.comix-v1.6.70.apk)
+- [Extension JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.70/tachiyomi-en.comix-v1.6.70.jar)
 
 Repository URL:
 
@@ -18,17 +18,19 @@ Repository URL:
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-[Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json). The repository uses Keiyoushi's protobuf format and requires extension API 1.6. The APK and index advertise build **106069**.
+[Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json). The repository uses Keiyoushi's protobuf format and requires extension API 1.6. The APK and index advertise build **106070**.
 
 The release is signed with the same key as previous independent builds and can be installed over them. On Android, switching from the official Keiyoushi-signed APK requires uninstalling only that extension first.
 
-## Search fix
+## Chapter refresh and domain
 
-The old browse URL made the site request the latest titles without the search phrase. The extension waited for a matching response and showed a loading spinner. The updated URL parameters follow the browse commit in [Keiyoushi PR #21077](https://github.com/keiyoushi/extensions-source/pull/21077).
+The chapter list uses the same site request client as the chapter reader. A site update broke the old discovery logic, even when the website itself displayed chapters. The extension still fetches up to 100 entries per request and can stop when it reaches a known chapter. Browse capture also handles JSON sent as bytes by the site's client.
 
-Tested on November 18, 2026 in desktop WebKit. “Got a Gallery in the Wild” returned as the first result on both mirrors in under a second. Both mirrors also passed searches with no results, pagination, combined filters, Popular, and Latest. The desktop tests exercised the extension's browse JavaScript and live site responses.
+The default mirror is now comix.li, with comix.ws available in source settings. The old comix.to domain redirects to comix.li. [Keiyoushi domain update](https://github.com/keiyoushi/extensions-source/pull/21842)
 
-All 52 JavaScript and 55 Kotlin regression tests passed. Release lint reported 0 errors and 2 existing generated manifest warnings. APK and JAR signatures, assets, source identity, and build number were verified.
+In desktop WebKit on December 10, 2026, “Got a Gallery in the Wild” returned 151 chapter entries, “Martial Arts Alone” returned 199, and “The Shepherd Wizard” returned 404. These totals include multiple uploads of the same chapter. A saved-chapter refresh used one request, and the tested chapter returned its page list on both mirrors. Title search, empty results, Popular, and Latest passed on both mirrors.
+
+All 49 JavaScript and 55 Kotlin regression tests passed. Release lint reported 0 errors. APK and JAR signatures, assets, source identity, and build number were verified.
 
 ## Rebuild
 
@@ -41,7 +43,7 @@ gradlew :src:en:comix:spotlessApply :src:en:comix:lintRelease :src:en:comix:asse
 Run regression tests:
 
 ```text
-node --experimental-vm-modules --test tests/site-api.test.cjs tests/chapter-list.test.cjs tests/details.test.cjs tests/tags-search.test.cjs
+node --experimental-vm-modules --test tests/*.test.cjs
 /path/to/upstream/gradlew -p tests/memo test
 ```
 
