@@ -11,13 +11,13 @@
         "name": "Comix",
         "packageName": "eu.kanade.tachiyomi.extension.en.comix",
         "resources": {
-          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.72/tachiyomi-en.comix-v1.6.72.apk",
+          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comix-v1.6.73.apk",
           "iconUrl": "https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/icon/comix.png",
-          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.72/tachiyomi-en.comix-v1.6.72.jar"
+          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comix-v1.6.73.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106072",
-        "versionName": "1.6.72",
+        "versionCode": "106073",
+        "versionName": "1.6.73",
         "contentWarning": "CONTENT_WARNING_MIXED",
         "sources": [
           {
@@ -29,10 +29,25 @@
               "https://comix.li",
               "https://comix.ws"
             ]
-          },
+          }
+        ]
+      },
+      {
+        "name": "ComicK",
+        "packageName": "eu.kanade.tachiyomi.extension.en.comickreader",
+        "resources": {
+          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comickreader-v1.6.1.apk",
+          "iconUrl": "https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/icon/comickreader.png",
+          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comickreader-v1.6.1.jar"
+        },
+        "extensionLib": "1.6",
+        "versionCode": "106001",
+        "versionName": "1.6.1",
+        "contentWarning": "CONTENT_WARNING_MIXED",
+        "sources": [
           {
             "id": "3988227398973477160",
-            "name": "ComicK (via COMIX)",
+            "name": "ComicK",
             "language": "en",
             "homeUrl": "https://comix.li",
             "mirrorUrls": [
