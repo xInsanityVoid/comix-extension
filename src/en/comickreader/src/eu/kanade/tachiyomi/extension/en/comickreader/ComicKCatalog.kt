@@ -7,6 +7,7 @@ import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -18,6 +19,7 @@ import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 
 private const val SLUG = "comicKSlug"
@@ -32,8 +34,9 @@ internal class ComicKCatalog(
     private val request: suspend (HttpUrl) -> List<ComicKTitle>,
     private val searchReader: suspend (String) -> List<Manga>,
     private val readChapters: suspend (SManga, List<SChapter>) -> List<SChapter>,
-    private val readKoma: (suspend (ComicKTitle, List<SChapter>) -> List<SChapter>)? = null,
+    private val providers: List<ChapterProvider> = emptyList(),
     private val verifyLatest: suspend (SChapter) -> Boolean = { true },
+    private val useComix: Boolean = true,
 ) {
     private val allowed = when (maxRating) {
         "", "pornographic" -> ratings
@@ -92,7 +95,7 @@ internal class ComicKCatalog(
             it.url.takeIf { path -> path.startsWith("title/") }?.substringAfter("title/")
                 ?.substringBefore('/')?.substringBefore('-')?.takeIf(readerId::matches)
         }.toSet()
-        if (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds)) {
+        if (useComix && (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds))) {
             throw Exception("Saved chapters belong to different COMIX titles. Check this series before refreshing.")
         }
         val existing = savedId ?: chapterIds.singleOrNull()
@@ -100,51 +103,85 @@ internal class ComicKCatalog(
             runCatching { Json.decodeFromJsonElement<ComicKTitle>(data) }.getOrNull()
                 ?.takeIf { manga.url == "/comic/" + it.hid && it.contentRating in allowed }
         }
+        val details = if (fetchDetails) {
+            try {
+                lookup(manga)
+            } catch (error: IOException) {
+                // A temporary catalog outage need not block known reader URLs.
+                if (!fetchChapters || cached == null) throw error
+                null
+            }
+        } else {
+            null
+        }
         val entry = when {
-            fetchDetails -> lookup(manga)
+            details != null -> details
             !fetchChapters -> null
             cached != null -> cached
-            existing == null || readKoma != null -> lookup(manga)
+            existing == null || providers.isNotEmpty() -> lookup(manga)
             else -> null
         }
-        val updated = if (fetchDetails) checkNotNull(entry).toManga() else manga
+        val updated = details?.toManga() ?: manga
         var id = existing
         val result = if (fetchChapters) {
-            val savedKoma = chapters.filter { it.url.startsWith("koma/") }
-            val savedComix = if (savedKoma.isEmpty()) chapters else chapters.filter { it.url.startsWith("title/") }
-            // A failed provider must not erase its saved translations. If neither can
-            // supply a list, report the failure instead of an empty successful update.
-            val (comix, other) = coroutineScope {
-                val secondary = async(start = CoroutineStart.UNDISPATCHED) {
-                    attempt { readKoma?.invoke(checkNotNull(entry), savedKoma).orEmpty() }
+            if (!useComix && providers.isEmpty()) throw Exception("Enable at least one reading site in ComicK settings.")
+            val saved = chapters.groupBy { it.providerKey() }
+            val savedComix = if (saved.keys.all { it == "title" }) chapters else saved["title"].orEmpty()
+            // Each site can succeed on its own. A slow or missing COMIX title never
+            // decides whether the other readers are queried.
+            val results = coroutineScope {
+                val jobs = providers.associateWith { provider ->
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        attempt {
+                            val rows = withTimeoutOrNull(15_000L) {
+                                provider.chapters(checkNotNull(entry), saved[provider.key].orEmpty())
+                            } ?: throw IOException("Timed out waiting for " + provider.label)
+                            check(rows.all { it.providerKey() == provider.key }) { "Invalid chapter URL from " + provider.label }
+                            rows
+                        }
+                    }
                 }
-                val primary = attempt {
-                    val matched = existing ?: match(checkNotNull(entry))
-                    val reader = SManga.create().apply { url = "/" + matched }
-                    readChapters(reader, savedComix).also { id = matched }
+                val all = linkedMapOf<String, Result<List<SChapter>>>()
+                if (useComix) {
+                    all["title"] = attempt {
+                        val matched = existing ?: withTimeoutOrNull(15_000L) { match(checkNotNull(entry)) }
+                            ?: throw IOException("Timed out searching COMIX")
+                        val reader = SManga.create().apply { url = "/" + matched }
+                        readChapters(reader, savedComix).also { id = matched }
+                    }
                 }
-                primary to secondary.await()
+                jobs.forEach { (provider, job) -> all[provider.key] = job.await() }
+                all
             }
-            val koma = attempt {
-                val rows = other.getOrThrow()
+            // A KOMA listing may be published before its images exist. Retry it on
+            // later refreshes without removing the same number from any other site.
+            results["koma"]?.getOrNull()?.let { rows ->
                 val latest = rows.maxByOrNull { it.chapter_number }
-                val otherMax = (comix.getOrNull() ?: savedComix).maxOfOrNull { it.chapter_number } ?: -1f
-                // A new KOMA listing can precede the actual upload. Check only a
-                // previously unseen leading chapter and retry it on the next refresh.
-                if (latest != null && latest.chapter_number > otherMax &&
-                    savedKoma.none { it.url == latest.url } && !verifyLatest(latest)
-                ) {
-                    rows.filterNot { it.url == latest.url }
-                } else {
-                    rows
+                val comixMax = (results["title"]?.getOrNull() ?: savedComix).maxOfOrNull { it.chapter_number } ?: -1f
+                if (latest != null && latest.chapter_number > comixMax && saved["koma"].orEmpty().none { it.url == latest.url }) {
+                    val checked = attempt {
+                        if (verifyLatest(latest)) rows else rows.filterNot { it.url == latest.url }
+                    }
+                    if (checked.isSuccess) results["koma"] = checked
                 }
             }
-            if (comix.getOrNull().isNullOrEmpty() && koma.getOrNull().isNullOrEmpty()) {
-                throw comix.exceptionOrNull() ?: koma.exceptionOrNull() ?: Exception("No English releases available yet.")
+            if (results.values.all { it.getOrNull().isNullOrEmpty() }) {
+                val failure = results.values.firstNotNullOfOrNull { it.exceptionOrNull() }
+                if (results.size == 1 && failure != null) throw failure
+                val checked = results.keys.joinToString { key ->
+                    providers.firstOrNull { it.key == key }?.label ?: "COMIX"
+                }
+                if (results.values.all { it.isFailure }) {
+                    throw IOException("Could not load chapters from $checked. Check your connection and retry.", failure)
+                }
+                throw IOException("No readable English chapters found on $checked. Try Global Search.", failure)
             }
-            val primary = comix.getOrNull()?.ifEmpty { savedComix } ?: savedComix
-            val extra = koma.getOrNull()?.ifEmpty { savedKoma } ?: savedKoma
-            (primary + extra).distinctBy { it.url }.sortedByDescending { it.chapter_number }
+            results.flatMap { (key, result) ->
+                // Keep saved editions during outages. Filter overlap by stable URL only.
+                val site = providers.firstOrNull { it.key == key }?.label ?: "COMIX"
+                val releases = result.getOrNull()?.takeIf { it.isNotEmpty() } ?: saved[key].orEmpty()
+                releases.onEach { it.labelRelease(site) }
+            }.distinctBy { it.url }.sortedByDescending { it.chapter_number }
         } else {
             chapters
         }
@@ -205,6 +242,9 @@ internal class ComicKTitle(
         get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
             ?: titles?.firstOrNull { it.lang == "en" }?.title ?: title
 
+    val originalNames: List<String>
+        get() = titles.orEmpty().filter { it.lang in originalLanguages }.map { it.title }
+
     val searchNames: List<String>
         get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
             .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
@@ -225,7 +265,7 @@ internal class ComicKTitle(
             // Retain only the identity fields for title matching during library updates.
             val info = ComicKTitle(
                 hid, slug, this@ComicKTitle.title, mediaType, contentRating,
-                externalIds = externalIds, titles = titles?.filter { it.lang == "en" },
+                externalIds = externalIds, titles = titles?.filter { it.lang == "en" || it.lang in originalLanguages },
                 country = country, year = year,
             )
             put(MATCH_INFO, Json.encodeToJsonElement(info))
@@ -245,7 +285,7 @@ internal class ComicKTitle(
             lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
                 append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
             }
-            append("English releases come from COMIX and KOMA Scans when available.")
+            append("Each English release lists its reading site. Check ComicK settings to choose sites.")
             desc?.takeIf(String::isNotBlank)?.let { append("\n\n").append(it) }
         }
     }
@@ -278,6 +318,7 @@ internal class ComicKTitle(
     }
 
     companion object {
+        private val originalLanguages = setOf("ko", "ja", "zh")
         private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
         private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
     }

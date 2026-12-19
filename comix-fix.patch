@@ -452,7 +452,7 @@ index 00000000..f5252c3b
 +})();
 diff --git a/src/en/comickreader/build.gradle.kts b/src/en/comickreader/build.gradle.kts
 new file mode 100644
-index 00000000..56008f17
+index 00000000..6f620a88
 --- /dev/null
 +++ b/src/en/comickreader/build.gradle.kts
 @@ -0,0 +1,28 @@
@@ -464,7 +464,7 @@ index 00000000..56008f17
 +
 +keiyoushi {
 +    name = "ComicK"
-+    versionCode = 1
++    versionCode = 2
 +    contentWarning = ContentWarning.MIXED
 +    libVersion = "1.6"
 +
@@ -1044,12 +1044,48 @@ sVX{*Tn)I!jnaS|%-%U-&LN-DSlFjqIQSun51q<k(H9C`f+A-|^0M<~2K>z>%
 literal 0
 HcmV?d00001
 
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterProvider.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterProvider.kt
+new file mode 100644
+index 00000000..75eed801
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterProvider.kt
+@@ -0,0 +1,30 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++
++internal interface ChapterProvider {
++    // The key is the permanent first component of a chapter URL, including in backups.
++    val key: String
++    val label: String
++    suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter>
++    suspend fun pages(chapter: SChapter): List<Page>
++    fun webUrl(chapter: SChapter): String
++}
++
++internal fun SChapter.providerKey() = url.substringBefore('/')
++
++internal fun List<ChapterProvider>.forChapter(chapter: SChapter): ChapterProvider? {
++    if (chapter.providerKey() == "title") return null
++    return singleOrNull { it.key == chapter.providerKey() }
++        ?: throw IllegalArgumentException("This chapter belongs to an unavailable site. Refresh the series.")
++}
++
++internal fun SChapter.labelRelease(site: String): SChapter {
++    val group = scanlator?.takeIf(String::isNotBlank)
++    if (group == null) scanlator = site
++    if (name.endsWith(" · $site")) return this
++    if (group != null && group != site && !name.contains(" · $group")) name += " · $group"
++    name += " · $site"
++    return this
++}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
 new file mode 100644
-index 00000000..32cd7de4
+index 00000000..b3709d83
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,684 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import android.content.SharedPreferences
@@ -1087,7 +1123,9 @@ index 00000000..32cd7de4
 +import okhttp3.Response
 +import okio.Buffer
 +import org.json.JSONObject
++import org.jsoup.nodes.Document
 +import java.io.IOException
++import java.util.concurrent.TimeUnit
 +import java.util.concurrent.atomic.AtomicInteger
 +import java.util.concurrent.atomic.AtomicLong
 +import kotlin.coroutines.cancellation.CancellationException
@@ -1103,15 +1141,42 @@ index 00000000..32cd7de4
 +
 +    private val preferences: SharedPreferences by getPreferencesLazy()
 +
-+    private val koma = KomaScans { url ->
-+        client.get(url, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
++    private val siteClient by lazy {
++        client.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
++    }
++
++    private fun siteHeaders(url: HttpUrl) = headersBuilder()
++        .removeAll("Origin")
++        .removeAll("Referer")
++        .set("Referer", "https://" + url.host + "/")
++        .build()
++
++    private suspend fun document(url: String): Document? {
++        val address = url.toHttpUrl()
++        return siteClient.get(address, siteHeaders(address), CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
 +            when {
 +                response.code == 404 -> null
-+                !response.isSuccessful -> throw IOException("KOMA returned HTTP " + response.code)
++                !response.isSuccessful -> throw IOException(address.host + " returned HTTP " + response.code)
 +                else -> response.asJsoup()
 +            }
 +        }
 +    }
++
++    private suspend fun siteJson(url: HttpUrl): JsonObject {
++        val requestHeaders = siteHeaders(url).newBuilder().set("Accept", "application/json").build()
++        return siteClient.get(url, requestHeaders, CacheControl.FORCE_NETWORK).parseAs()
++    }
++
++    private val koma = KomaScans(::document)
++    private val readers = listOf(
++        koma,
++        MangaRead(::document),
++        MangaDex(::siteJson),
++        Scanlator(::document),
++        Webtoon(::document, ::siteJson),
++    )
++
++    private fun enabled(key: String) = preferences.getBoolean(SITE_PREF + key, true)
 +
 +    private fun catalog() = ComicKCatalog(
 +        maxRating = preferences.contentRating(),
@@ -1133,7 +1198,8 @@ index 00000000..32cd7de4
 +            browseResults(url).result.items
 +        },
 +        readChapters = ::readComix,
-+        readKoma = koma::chapters,
++        providers = readers.filter { enabled(it.key) },
++        useComix = enabled("title"),
 +        verifyLatest = ::hasFirstImage,
 +    )
 +
@@ -1141,7 +1207,7 @@ index 00000000..32cd7de4
 +        return try {
 +            val image = koma.pages(chapter).firstOrNull()?.imageUrl ?: return false
 +            val request = Request.Builder().url(image).head().cacheControl(CacheControl.FORCE_NETWORK).build()
-+            client.newCall(request).await().use { it.code != 404 && it.code != 410 }
++            siteClient.newCall(request).await().use { it.code != 404 && it.code != 410 }
 +        } catch (cancelled: CancellationException) {
 +            throw cancelled
 +        } catch (_: IOException) {
@@ -1154,10 +1220,8 @@ index 00000000..32cd7de4
 +        .addInterceptor(::altHostFallback)
 +        .addInterceptor { chain ->
 +            val request = chain.request()
-+            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
-+                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures" ||
-+                request.url.host == "komascans.com" || request.url.host.endsWith(".komascans.com")
-+            ) {
++            // Image-path retries belong exclusively to pages built by the COMIX reader.
++            if (request.url.fragment != COMIX_IMAGE) {
 +                return@addInterceptor chain.proceed(request)
 +            }
 +
@@ -1180,7 +1244,11 @@ index 00000000..32cd7de4
 +        }
 +        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
 +        .rateLimit(2) { it.host == "komascans.com" }
-+        .rateLimit(5)
++        .rateLimit(3) { it.host == "api.mangadex.org" }
++        .rateLimit(2) { it.host == "www.mangaread.org" }
++        .rateLimit(2) { it.host == "en-thunderscans.com" }
++        .rateLimit(2) { it.host.endsWith(".webtoons.com") }
++        .rateLimit(5) { it.host !in SITE_HOSTS }
 +
 +    private val baseUrlHost get() = baseUrl.toHttpUrl().host
 +
@@ -1405,11 +1473,8 @@ index 00000000..32cd7de4
 +        ).parseAs<SearchResponse>()
 +    }
 +
-+    override fun getChapterUrl(chapter: SChapter) = if (chapter.url.startsWith("koma/")) {
-+        koma.webUrl(chapter)
-+    } else {
-+        "$baseUrl/${chapter.url}"
-+    }
++    override fun getChapterUrl(chapter: SChapter) = readers.forChapter(chapter)?.webUrl(chapter)
++        ?: "$baseUrl/${chapter.url}"
 +
 +    private suspend fun getWebViewChapterList(
 +        manga: SManga,
@@ -1463,16 +1528,19 @@ index 00000000..32cd7de4
 +    // Comix image domains block any image requests with Referer/Origin
 +    override fun imageRequest(page: Page): Request {
 +        val imageUrl = page.imageUrl ?: return super.imageRequest(page)
-+        val requestHeaders = headersBuilder()
-+            .removeAll("Origin")
-+            .removeAll("Referer")
-+            .build()
-+        return GET(imageUrl, requestHeaders)
++        val builder = headersBuilder().removeAll("Origin").removeAll("Referer")
++        val host = imageUrl.toHttpUrl().host
++        when {
++            host.endsWith(".pstatic.net") -> builder.set("Referer", "https://www.webtoons.com/")
++            host.endsWith(".mangaread.org") -> builder.set("Referer", "https://www.mangaread.org/")
++            host.endsWith(".mangadex.network") || host.endsWith(".mangadex.org") -> builder.set("Referer", "https://mangadex.org/")
++        }
++        return GET(imageUrl, builder.build())
 +    }
 +
 +    override suspend fun getPageList(chapter: SChapter): List<Page> {
-+        if (chapter.url.startsWith("koma/")) {
-+            return koma.pages(chapter).ifEmpty { throw IOException("KOMA Scans has no pages for this release yet.") }
++        readers.forChapter(chapter)?.let { provider ->
++            return provider.pages(chapter).ifEmpty { throw IOException(provider.label + " has no pages for this release yet.") }
 +        }
 +        val chapterId = chapter.releaseId() ?: throw Exception("Could not find the chapter id")
 +        val chapterUrl = getChapterUrl(chapter)
@@ -1511,7 +1579,7 @@ index 00000000..32cd7de4
 +                    addQueryParameter("v3", null)
 +                }
 +                val altHosts = pages.altHosts(full.host, index)
-+                if (altHosts.isNotEmpty()) fragment(ALT_HOSTS_FRAGMENT + altHosts.joinToString(","))
++                fragment(if (altHosts.isEmpty()) COMIX_IMAGE else ALT_HOSTS_FRAGMENT + altHosts.joinToString(","))
 +            }.build().toString()
 +            Page(index, imageUrl = url)
 +        }
@@ -1639,6 +1707,16 @@ index 00000000..32cd7de4
 +        pathSegments[4] == "chapters"
 +
 +    override fun setupPreferenceScreen(screen: PreferenceScreen) {
++        val sites = listOf("title" to "COMIX") + readers.map { it.key to it.label }
++        for ((id, site) in sites) {
++            SwitchPreferenceCompat(screen.context).apply {
++                key = SITE_PREF + id
++                title = "Include $site"
++                summary = "Show releases from $site on the next chapter refresh."
++                setDefaultValue(true)
++            }.let(screen::addPreference)
++        }
++
 +        SwitchPreferenceCompat(screen.context).apply {
 +            key = PREF_INCREMENTAL
 +            title = "Faster COMIX refreshes"
@@ -1662,8 +1740,18 @@ index 00000000..32cd7de4
 +        private const val PREF_CONTENT_RATING = "pref_content_rating"
 +        private const val PREF_INCREMENTAL = "comick_incremental_releases"
 +        private const val DEFAULT_CONTENT_RATING = "suggestive"
-+        private const val WEBVIEW_TIMEOUT_SECONDS = 120L
-+        private const val DATA_REQUEST_WAIT_SECONDS = 60L
++        private const val SITE_PREF = "comick_reader_"
++        private const val COMIX_IMAGE = "comix-image"
++        private val SITE_HOSTS = setOf(
++            "api.mangadex.org",
++            "www.mangaread.org",
++            "komascans.com",
++            "en-thunderscans.com",
++            "www.webtoons.com",
++            "m.webtoons.com",
++        )
++        private const val WEBVIEW_TIMEOUT_SECONDS = 12L
++        private const val DATA_REQUEST_WAIT_SECONDS = 15L
 +        private const val SCRIPT_RETRY_INTERVAL_MS = 100L
 +        private const val MAX_CHAPTER_PAGES = 1000
 +        private const val CHAPTER_LIST_RESUME_PREFIX = "chapterListResume_"
@@ -1684,10 +1772,10 @@ index 00000000..32cd7de4
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
 new file mode 100644
-index 00000000..0a4da367
+index 00000000..1cfc2d4d
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,325 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import eu.kanade.tachiyomi.source.model.MangasPage
@@ -1697,6 +1785,7 @@ index 00000000..0a4da367
 +import kotlinx.coroutines.CoroutineStart
 +import kotlinx.coroutines.async
 +import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.withTimeoutOrNull
 +import kotlinx.serialization.SerialName
 +import kotlinx.serialization.Serializable
 +import kotlinx.serialization.json.Json
@@ -1708,6 +1797,7 @@ index 00000000..0a4da367
 +import okhttp3.HttpUrl
 +import okhttp3.HttpUrl.Companion.toHttpUrl
 +import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import java.io.IOException
 +import kotlin.coroutines.cancellation.CancellationException
 +
 +private const val SLUG = "comicKSlug"
@@ -1722,8 +1812,9 @@ index 00000000..0a4da367
 +    private val request: suspend (HttpUrl) -> List<ComicKTitle>,
 +    private val searchReader: suspend (String) -> List<Manga>,
 +    private val readChapters: suspend (SManga, List<SChapter>) -> List<SChapter>,
-+    private val readKoma: (suspend (ComicKTitle, List<SChapter>) -> List<SChapter>)? = null,
++    private val providers: List<ChapterProvider> = emptyList(),
 +    private val verifyLatest: suspend (SChapter) -> Boolean = { true },
++    private val useComix: Boolean = true,
 +) {
 +    private val allowed = when (maxRating) {
 +        "", "pornographic" -> ratings
@@ -1782,7 +1873,7 @@ index 00000000..0a4da367
 +            it.url.takeIf { path -> path.startsWith("title/") }?.substringAfter("title/")
 +                ?.substringBefore('/')?.substringBefore('-')?.takeIf(readerId::matches)
 +        }.toSet()
-+        if (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds)) {
++        if (useComix && (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds))) {
 +            throw Exception("Saved chapters belong to different COMIX titles. Check this series before refreshing.")
 +        }
 +        val existing = savedId ?: chapterIds.singleOrNull()
@@ -1790,51 +1881,85 @@ index 00000000..0a4da367
 +            runCatching { Json.decodeFromJsonElement<ComicKTitle>(data) }.getOrNull()
 +                ?.takeIf { manga.url == "/comic/" + it.hid && it.contentRating in allowed }
 +        }
++        val details = if (fetchDetails) {
++            try {
++                lookup(manga)
++            } catch (error: IOException) {
++                // A temporary catalog outage need not block known reader URLs.
++                if (!fetchChapters || cached == null) throw error
++                null
++            }
++        } else {
++            null
++        }
 +        val entry = when {
-+            fetchDetails -> lookup(manga)
++            details != null -> details
 +            !fetchChapters -> null
 +            cached != null -> cached
-+            existing == null || readKoma != null -> lookup(manga)
++            existing == null || providers.isNotEmpty() -> lookup(manga)
 +            else -> null
 +        }
-+        val updated = if (fetchDetails) checkNotNull(entry).toManga() else manga
++        val updated = details?.toManga() ?: manga
 +        var id = existing
 +        val result = if (fetchChapters) {
-+            val savedKoma = chapters.filter { it.url.startsWith("koma/") }
-+            val savedComix = if (savedKoma.isEmpty()) chapters else chapters.filter { it.url.startsWith("title/") }
-+            // A failed provider must not erase its saved translations. If neither can
-+            // supply a list, report the failure instead of an empty successful update.
-+            val (comix, other) = coroutineScope {
-+                val secondary = async(start = CoroutineStart.UNDISPATCHED) {
-+                    attempt { readKoma?.invoke(checkNotNull(entry), savedKoma).orEmpty() }
++            if (!useComix && providers.isEmpty()) throw Exception("Enable at least one reading site in ComicK settings.")
++            val saved = chapters.groupBy { it.providerKey() }
++            val savedComix = if (saved.keys.all { it == "title" }) chapters else saved["title"].orEmpty()
++            // Each site can succeed on its own. A slow or missing COMIX title never
++            // decides whether the other readers are queried.
++            val results = coroutineScope {
++                val jobs = providers.associateWith { provider ->
++                    async(start = CoroutineStart.UNDISPATCHED) {
++                        attempt {
++                            val rows = withTimeoutOrNull(15_000L) {
++                                provider.chapters(checkNotNull(entry), saved[provider.key].orEmpty())
++                            } ?: throw IOException("Timed out waiting for " + provider.label)
++                            check(rows.all { it.providerKey() == provider.key }) { "Invalid chapter URL from " + provider.label }
++                            rows
++                        }
++                    }
 +                }
-+                val primary = attempt {
-+                    val matched = existing ?: match(checkNotNull(entry))
-+                    val reader = SManga.create().apply { url = "/" + matched }
-+                    readChapters(reader, savedComix).also { id = matched }
++                val all = linkedMapOf<String, Result<List<SChapter>>>()
++                if (useComix) {
++                    all["title"] = attempt {
++                        val matched = existing ?: withTimeoutOrNull(15_000L) { match(checkNotNull(entry)) }
++                            ?: throw IOException("Timed out searching COMIX")
++                        val reader = SManga.create().apply { url = "/" + matched }
++                        readChapters(reader, savedComix).also { id = matched }
++                    }
 +                }
-+                primary to secondary.await()
++                jobs.forEach { (provider, job) -> all[provider.key] = job.await() }
++                all
 +            }
-+            val koma = attempt {
-+                val rows = other.getOrThrow()
++            // A KOMA listing may be published before its images exist. Retry it on
++            // later refreshes without removing the same number from any other site.
++            results["koma"]?.getOrNull()?.let { rows ->
 +                val latest = rows.maxByOrNull { it.chapter_number }
-+                val otherMax = (comix.getOrNull() ?: savedComix).maxOfOrNull { it.chapter_number } ?: -1f
-+                // A new KOMA listing can precede the actual upload. Check only a
-+                // previously unseen leading chapter and retry it on the next refresh.
-+                if (latest != null && latest.chapter_number > otherMax &&
-+                    savedKoma.none { it.url == latest.url } && !verifyLatest(latest)
-+                ) {
-+                    rows.filterNot { it.url == latest.url }
-+                } else {
-+                    rows
++                val comixMax = (results["title"]?.getOrNull() ?: savedComix).maxOfOrNull { it.chapter_number } ?: -1f
++                if (latest != null && latest.chapter_number > comixMax && saved["koma"].orEmpty().none { it.url == latest.url }) {
++                    val checked = attempt {
++                        if (verifyLatest(latest)) rows else rows.filterNot { it.url == latest.url }
++                    }
++                    if (checked.isSuccess) results["koma"] = checked
 +                }
 +            }
-+            if (comix.getOrNull().isNullOrEmpty() && koma.getOrNull().isNullOrEmpty()) {
-+                throw comix.exceptionOrNull() ?: koma.exceptionOrNull() ?: Exception("No English releases available yet.")
++            if (results.values.all { it.getOrNull().isNullOrEmpty() }) {
++                val failure = results.values.firstNotNullOfOrNull { it.exceptionOrNull() }
++                if (results.size == 1 && failure != null) throw failure
++                val checked = results.keys.joinToString { key ->
++                    providers.firstOrNull { it.key == key }?.label ?: "COMIX"
++                }
++                if (results.values.all { it.isFailure }) {
++                    throw IOException("Could not load chapters from $checked. Check your connection and retry.", failure)
++                }
++                throw IOException("No readable English chapters found on $checked. Try Global Search.", failure)
 +            }
-+            val primary = comix.getOrNull()?.ifEmpty { savedComix } ?: savedComix
-+            val extra = koma.getOrNull()?.ifEmpty { savedKoma } ?: savedKoma
-+            (primary + extra).distinctBy { it.url }.sortedByDescending { it.chapter_number }
++            results.flatMap { (key, result) ->
++                // Keep saved editions during outages. Filter overlap by stable URL only.
++                val site = providers.firstOrNull { it.key == key }?.label ?: "COMIX"
++                val releases = result.getOrNull()?.takeIf { it.isNotEmpty() } ?: saved[key].orEmpty()
++                releases.onEach { it.labelRelease(site) }
++            }.distinctBy { it.url }.sortedByDescending { it.chapter_number }
 +        } else {
 +            chapters
 +        }
@@ -1895,6 +2020,9 @@ index 00000000..0a4da367
 +        get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
 +            ?: titles?.firstOrNull { it.lang == "en" }?.title ?: title
 +
++    val originalNames: List<String>
++        get() = titles.orEmpty().filter { it.lang in originalLanguages }.map { it.title }
++
 +    val searchNames: List<String>
 +        get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
 +            .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
@@ -1915,7 +2043,7 @@ index 00000000..0a4da367
 +            // Retain only the identity fields for title matching during library updates.
 +            val info = ComicKTitle(
 +                hid, slug, this@ComicKTitle.title, mediaType, contentRating,
-+                externalIds = externalIds, titles = titles?.filter { it.lang == "en" },
++                externalIds = externalIds, titles = titles?.filter { it.lang == "en" || it.lang in originalLanguages },
 +                country = country, year = year,
 +            )
 +            put(MATCH_INFO, Json.encodeToJsonElement(info))
@@ -1935,7 +2063,7 @@ index 00000000..0a4da367
 +            lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
 +                append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
 +            }
-+            append("English releases come from COMIX and KOMA Scans when available.")
++            append("Each English release lists its reading site. Check ComicK settings to choose sites.")
 +            desc?.takeIf(String::isNotBlank)?.let { append("\n\n").append(it) }
 +        }
 +    }
@@ -1968,6 +2096,7 @@ index 00000000..0a4da367
 +    }
 +
 +    companion object {
++        private val originalLanguages = setOf("ko", "ja", "zh")
 +        private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
 +        private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
 +    }
@@ -2203,10 +2332,10 @@ index 00000000..649589eb
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt
 new file mode 100644
-index 00000000..98d3d37e
+index 00000000..7e719694
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,114 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import eu.kanade.tachiyomi.source.model.Page
@@ -2215,8 +2344,11 @@ index 00000000..98d3d37e
 +import org.jsoup.nodes.Document
 +import kotlin.time.Instant
 +
-+internal class KomaScans(private val get: suspend (String) -> Document?) {
-+    suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++internal class KomaScans(private val get: suspend (String) -> Document?) : ChapterProvider {
++    override val key = "koma"
++    override val label = "KOMA Scans"
++
++    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
 +        val candidates = setOf(title.slug.replace(comicKPrefix, ""), title.displayTitle.slug())
 +        val savedSlug = saved.firstOrNull()?.url?.substringAfter("koma/")?.substringBefore('/')
 +        val names = title.searchNames.map { it.slug() }.filter(String::isNotEmpty).toSet()
@@ -2286,12 +2418,12 @@ index 00000000..98d3d37e
 +        return chapters
 +    }
 +
-+    fun webUrl(chapter: SChapter): String {
++    override fun webUrl(chapter: SChapter): String {
 +        require(release.matches(chapter.url)) { "Invalid KOMA Scans chapter link" }
 +        return "$HOST/en/read/" + chapter.url.removePrefix("koma/")
 +    }
 +
-+    suspend fun pages(chapter: SChapter): List<Page> {
++    override suspend fun pages(chapter: SChapter): List<Page> {
 +        val url = webUrl(chapter)
 +        val doc = get(url) ?: return emptyList()
 +        val canonical = doc.selectFirst("link[rel=canonical]")?.attr("href")
@@ -2316,6 +2448,285 @@ index 00000000..98d3d37e
 +        val seriesType = Regex("Read (Manga|Manhwa|Manhua) Online", RegexOption.IGNORE_CASE)
 +        val chapterCount = Regex("""([0-9,]+) chapters?\b""")
 +        val unavailable = Regex("""\b(upcoming|preview|locked)\b""", RegexOption.IGNORE_CASE)
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaDex.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaDex.kt
+new file mode 100644
+index 00000000..b18df66c
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaDex.kt
+@@ -0,0 +1,186 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import keiyoushi.utils.parseAs
++import keiyoushi.utils.tryParse
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonObject
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import kotlin.time.Instant
++
++internal class MangaDex(private val get: suspend (HttpUrl) -> JsonObject) : ChapterProvider {
++    override val key = "mangadex"
++    override val label = "MangaDex"
++
++    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++        val savedIds = saved.map { ids(it).first }.toSet()
++        val linked = title.externalIds?.get(key)?.takeIf(uuid::matches)
++        check(savedIds.size <= 1 && (linked == null || savedIds.isEmpty() || linked in savedIds)) {
++            "Saved MangaDex chapters belong to a different series"
++        }
++        val manga = linked ?: savedIds.singleOrNull() ?: lookup(title) ?: return emptyList()
++        val feed = "$API/manga/$manga/feed".toHttpUrl().newBuilder()
++            .addQueryParameter("translatedLanguage[]", "en")
++            .addQueryParameter("includes[]", "scanlation_group")
++            .addQueryParameter("order[chapter]", "desc")
++            .addQueryParameter("order[publishAt]", "desc")
++            .addQueryParameter("limit", "500")
++            .ratings(title)
++        val chapters = mutableListOf<SChapter>()
++        val seen = mutableSetOf<String>()
++        do {
++            val url = feed.setQueryParameter("offset", seen.size.toString()).build()
++            val page = get(url).parseAs<Feed>()
++            check(page.offset == seen.size && (page.data.isNotEmpty() || seen.size == page.total)) {
++                "Incomplete MangaDex chapter list"
++            }
++            for (release in page.data) {
++                check(uuid.matches(release.id) && seen.add(release.id)) { "Invalid or repeated MangaDex chapter" }
++                release.chapter(manga)?.let(chapters::add)
++            }
++        } while (seen.size < page.total)
++        return chapters
++    }
++
++    private suspend fun lookup(title: ComicKTitle): String? {
++        val names = (title.searchNames + title.originalNames).map { it.normalized() }.filter(String::isNotEmpty).toSet()
++        val slugName = title.slug.replace(prefix, "").replace('-', ' ')
++        val terms = (title.searchNames + slugName).filter(String::isNotBlank).distinctBy { it.normalized() }
++        val byName = mutableSetOf<String>()
++        for (term in terms.take(2)) {
++            val url = "$API/manga".toHttpUrl().newBuilder()
++                .addQueryParameter("title", term)
++                .addQueryParameter("limit", "20")
++                .ratings(title)
++                .build()
++            val candidates = get(url).parseAs<Search>().data
++            val strong = mutableSetOf<String>()
++            for (candidate in candidates) {
++                if (!uuid.matches(candidate.id)) continue
++                val info = candidate.attributes
++                val shared = trackers.mapNotNull { (remote, local) ->
++                    val a = info.links?.get(remote)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                    val b = title.externalIds?.get(local)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                    a == b
++                }
++                if (shared.isNotEmpty()) {
++                    if (shared.all { it }) strong += candidate.id
++                    continue
++                }
++                if (title.year == null || title.year != info.year || title.format == null || title.format != info.format) continue
++                val alternatives = info.title.values + info.altTitles.flatMap { it.values }
++                if (alternatives.any { it.normalized() in names }) byName += candidate.id
++            }
++            if (strong.isNotEmpty()) return strong.singleOrNull()
++        }
++        return byName.singleOrNull()
++    }
++
++    private fun HttpUrl.Builder.ratings(title: ComicKTitle) = apply {
++        // The API excludes explicit titles by default. Only request those for a matching catalog entry.
++        if (title.contentRating == "pornographic") addQueryParameter("contentRating[]", "pornographic")
++    }
++
++    override fun webUrl(chapter: SChapter) = "https://mangadex.org/chapter/" + ids(chapter).second
++
++    override suspend fun pages(chapter: SChapter): List<Page> {
++        val id = ids(chapter).second
++        val server = get("$API/at-home/server/$id?forcePort443=true".toHttpUrl()).parseAs<Server>()
++        val base = server.baseUrl.toHttpUrl()
++        check(base.isHttps && (base.host.endsWith(".mangadex.network") || base.host.endsWith(".mangadex.org"))) {
++            "Unrecognized MangaDex image server"
++        }
++        val directory = base.newBuilder().addPathSegment("data").addPathSegment(server.chapter.hash).build()
++        return server.chapter.data.mapIndexed { index, file ->
++            Page(index, imageUrl = directory.newBuilder().addPathSegment(file).build().toString())
++        }
++    }
++
++    private fun ids(chapter: SChapter): Pair<String, String> {
++        val parts = chapter.url.split('/')
++        require(parts.size == 3 && parts[0] == key && uuid.matches(parts[1]) && uuid.matches(parts[2])) {
++            "Invalid MangaDex chapter link"
++        }
++        return parts[1] to parts[2]
++    }
++
++    private fun String.normalized() = lowercase().filter(Char::isLetterOrDigit)
++
++    @Serializable
++    private class Search(val data: List<Candidate>)
++
++    @Serializable
++    private class Candidate(val id: String, val attributes: Series)
++
++    @Serializable
++    private class Series(
++        val title: Map<String, String>,
++        val altTitles: List<Map<String, String>> = emptyList(),
++        val links: Map<String, String?>? = null,
++        val year: Int? = null,
++        private val originalLanguage: String? = null,
++    ) {
++        val format: String?
++            get() = when (originalLanguage) {
++                "ko" -> "manhwa"
++                "ja" -> "manga"
++                "zh", "zh-hk" -> "manhua"
++                else -> null
++            }
++    }
++
++    @Serializable
++    private class Feed(val data: List<Release>, val offset: Int, val total: Int)
++
++    @Serializable
++    private class Release(val id: String, private val attributes: Details, private val relationships: List<Relation>) {
++        fun chapter(manga: String): SChapter? {
++            val info = attributes
++            if (info.translatedLanguage != "en" || info.isUnavailable || info.pages <= 0 || !info.externalUrl.isNullOrBlank()) return null
++            check(relationships.none { it.type == "manga" && it.id != manga }) { "MangaDex returned a chapter from another series" }
++            val groups = relationships.filter { it.type == "scanlation_group" }
++                .mapNotNull { it.attributes?.name?.takeIf(String::isNotBlank) }.distinct()
++            val number = info.chapter?.takeIf(String::isNotBlank)
++            val subtitle = info.title?.takeIf(String::isNotBlank)
++            return SChapter.create().apply {
++                url = "mangadex/$manga/${this@Release.id}"
++                name = listOfNotNull(number?.let { "Chapter $it" }, subtitle).joinToString(" - ").ifBlank { "Unnumbered chapter" }
++                chapter_number = number?.toFloatOrNull() ?: -1f
++                scanlator = groups.joinToString().ifBlank { null }
++                date_upload = Instant.tryParse(info.publishAt)
++            }
++        }
++    }
++
++    @Serializable
++    private class Details(
++        val chapter: String? = null,
++        val title: String? = null,
++        val translatedLanguage: String,
++        val isUnavailable: Boolean = false,
++        val externalUrl: String? = null,
++        val pages: Int,
++        val publishAt: String? = null,
++    )
++
++    @Serializable
++    private class Relation(val type: String, val id: String, val attributes: Group? = null)
++
++    @Serializable
++    private class Group(val name: String? = null)
++
++    @Serializable
++    private class Server(val baseUrl: String, val chapter: Images)
++
++    @Serializable
++    private class Images(val hash: String, val data: List<String>)
++
++    private companion object {
++        const val API = "https://api.mangadex.org"
++        val uuid = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
++        val prefix = Regex("^0[0-9]+-")
++        val trackers = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates")
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaRead.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaRead.kt
+new file mode 100644
+index 00000000..58f53e70
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/MangaRead.kt
+@@ -0,0 +1,81 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import keiyoushi.utils.tryParseDate
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import org.jsoup.nodes.Document
++import java.time.format.DateTimeFormatter
++import java.util.Locale
++
++internal class MangaRead(private val get: suspend (String) -> Document?) : ChapterProvider {
++    override val key = "mangaread"
++    override val label = "MangaRead"
++
++    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++        val aliases = title.searchNames.map { it.slug() }.filter(String::isNotBlank).toSet()
++        val savedSlug = saved.firstOrNull()?.url?.split('/')?.getOrNull(1)
++        val slugs = (listOfNotNull(savedSlug, title.slug.replace(prefix, "")) + aliases)
++            .distinct().filter { validSlug.matches(it) }.take(2)
++        for (slug in slugs) {
++            val series = "$HOST/manga/$slug/"
++            val document = get(series) ?: continue
++            val canonical = document.selectFirst("link[rel=canonical]")?.attr("href")
++            if (canonical != null && canonical != series) continue
++            val heading = document.selectFirst(".post-title h1")?.text() ?: continue
++            if (heading.slug() !in aliases) continue
++            val year = document.selectFirst("a[href*=/release/]")?.text()?.toIntOrNull()
++            if (year != null && title.year != null && year != title.year) continue
++            val rows = document.select(".listing-chapters_wrap li.wp-manga-chapter")
++            val result = rows.mapNotNull { row ->
++                val link = row.selectFirst("a[href]") ?: return@mapNotNull null
++                val href = link.attr("href").removePrefix(HOST)
++                if (!href.startsWith("/manga/$slug/")) return@mapNotNull null
++                val path = key + "/" + href.removePrefix("/manga/").trimEnd('/')
++                if (!chapterPath.matches(path)) return@mapNotNull null
++                val number = chapterNumber.find(link.text())?.groupValues?.get(1) ?: return@mapNotNull null
++                SChapter.create().apply {
++                    url = path
++                    chapter_number = number.toFloat()
++                    name = "Chapter $number"
++                    scanlator = label
++                    date_upload = dateFormat.tryParseDate(row.selectFirst(".chapter-release-date")?.text())
++                }
++            }.distinctBy { it.url }
++            if (result.isNotEmpty()) return result
++        }
++        return emptyList()
++    }
++
++    override fun webUrl(chapter: SChapter): String {
++        require(chapterPath.matches(chapter.url)) { "Invalid MangaRead chapter link." }
++        return HOST + "/manga/" + chapter.url.substringAfter('/') + "/"
++    }
++
++    override suspend fun pages(chapter: SChapter): List<Page> {
++        val url = webUrl(chapter)
++        val doc = get(url) ?: return emptyList()
++        val location = doc.location().toHttpUrlOrNull()
++        check(location == null || location.toString().trimEnd('/') == url.trimEnd('/')) { "MangaRead redirected to another chapter." }
++        return doc.select(".reading-content img.wp-manga-chapter-img").mapIndexed { index, image ->
++            val src = image.attr("data-src").trim().ifEmpty { image.attr("src").trim() }
++            val page = src.toHttpUrlOrNull()
++            check(page != null && page.isHttps && (page.host == "mangaread.org" || page.host.endsWith(".mangaread.org"))) {
++                "Invalid MangaRead image link."
++            }
++            Page(index, imageUrl = page.toString())
++        }
++    }
++
++    private fun String.slug() = lowercase().replace(nonLetters, "-").trim('-')
++
++    private companion object {
++        const val HOST = "https://www.mangaread.org"
++        val validSlug = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
++        val nonLetters = Regex("""[^\p{L}\p{N}]+""")
++        val prefix = Regex("^0[0-9]+-")
++        val chapterNumber = Regex("""^Chapter\s+(\d+(?:\.\d+)?)\b""", RegexOption.IGNORE_CASE)
++        val chapterPath = Regex("""mangaread/[a-z0-9]+(?:-[a-z0-9]+)*/chapter-[0-9]+(?:[.-][a-z0-9]+)*""")
++        val dateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.US)
 +    }
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ReaderModels.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ReaderModels.kt
@@ -2523,6 +2934,246 @@ index 00000000..b4739bcb
 +        "y", "yr", "yrs", "year", "years" -> calendar.add(Calendar.YEAR, -amount)
 +    }
 +    return calendar.timeInMillis
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Scanlator.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Scanlator.kt
+new file mode 100644
+index 00000000..93201c47
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Scanlator.kt
+@@ -0,0 +1,99 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import keiyoushi.utils.parseAs
++import keiyoushi.utils.tryParseDate
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import org.jsoup.nodes.Document
++import java.time.format.DateTimeFormatter
++import java.util.Locale
++
++internal class Scanlator(private val get: suspend (String) -> Document?) : ChapterProvider {
++    override val key = "thunder"
++    override val label = "Thunder Scans"
++
++    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++        val names = title.searchNames.map { it.slug() }.filter(String::isNotEmpty).toSet()
++        val savedSlug = saved.firstOrNull { release.matches(it.url) }?.url?.substringAfter('/')?.substringBeforeLast("-chapter-")
++        val candidates = (listOfNotNull(savedSlug, title.displayTitle.slug(), title.slug.replace(prefix, "")) + names)
++            .distinct().filter { validSlug.matches(it) }.take(2)
++        for (slug in candidates) {
++            val series = "$HOST/comics/$slug/"
++            val doc = get(series) ?: continue
++            if (doc.selectFirst("link[rel=canonical]")?.absUrl("href") != series) continue
++            if (doc.selectFirst("h1.entry-title")?.text()?.slug() !in names) continue
++            val year = doc.selectFirst(".tsinfo h1:matchesOwn(^Released$) + i")?.text()?.toIntOrNull()
++            if (title.year != null && year != null && title.year != year) continue
++            val type = doc.selectFirst(".tsinfo h1:matchesOwn(^Type$) + i")?.text()?.lowercase()
++            if (type != null && type !in comicTypes) continue
++            // Thunder sometimes labels a Korean comic as Manhua. Require an exact original title too.
++            if (type != null && title.format != null && title.format != type) {
++                val originals = doc.selectFirst(".alternative .desktop-titles")?.text()?.split('|').orEmpty().map { it.trim() }
++                if (title.originalNames.none { it.isNotBlank() && it in originals }) continue
++            }
++            return doc.select("#chapterlist li[data-num]").mapNotNull { row ->
++                val link = row.selectFirst("a[href]:not([data-coin]):not([data-bs-target])") ?: return@mapNotNull null
++                val number = row.attr("data-num")
++                if (!chapterNumber.matches(number)) return@mapNotNull null
++                val path = "$slug-chapter-" + number.replace('.', '-')
++                if (link.absUrl("href") != "$HOST/$path/") return@mapNotNull null
++                SChapter.create().apply {
++                    url = "$key/$path"
++                    name = "Chapter $number"
++                    chapter_number = number.toFloat()
++                    scanlator = label
++                    date_upload = dateFormat.tryParseDate(row.selectFirst(".chapterdate")?.text())
++                }
++            }.distinctBy { it.url }
++        }
++        return emptyList()
++    }
++
++    override fun webUrl(chapter: SChapter): String {
++        require(release.matches(chapter.url)) { "Invalid Thunder Scans chapter link." }
++        return HOST + "/" + chapter.url.substringAfter('/') + "/"
++    }
++
++    override suspend fun pages(chapter: SChapter): List<Page> {
++        val url = webUrl(chapter)
++        val doc = get(url) ?: return emptyList()
++        check(doc.selectFirst("link[rel=canonical]")?.absUrl("href") == url) { "Thunder Scans returned another chapter." }
++        val script = doc.selectFirst("script:containsData(ts_reader.run)")?.data() ?: return emptyList()
++        val reader = script.substringAfter("ts_reader.run(").substringBeforeLast(");").parseAs<Reader>()
++        if (reader.locked || reader.novel) return emptyList()
++        val images = reader.sources.firstOrNull { it.images.isNotEmpty() }?.images ?: return emptyList()
++        return images.mapIndexed { index, src ->
++            val image = src.toHttpUrlOrNull()
++            check(image != null && image.toString().startsWith("$HOST/wp-content/uploads/manga/")) {
++                "Invalid Thunder Scans page " + (index + 1)
++            }
++            Page(index, imageUrl = image.toString())
++        }
++    }
++
++    @Serializable
++    private class Reader(
++        val sources: List<Server>,
++        @SerialName("protected") val locked: Boolean = false,
++        @SerialName("is_novel") val novel: Boolean = false,
++    )
++
++    @Serializable
++    private class Server(val images: List<String>)
++
++    private fun String.slug() = lowercase().replace(punctuation, "-").trim('-')
++
++    private companion object {
++        const val HOST = "https://en-thunderscans.com"
++        val prefix = Regex("^0[0-9]+-")
++        val punctuation = Regex("""[^\p{L}\p{N}]+""")
++        val validSlug = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
++        val chapterNumber = Regex("""[0-9]+(?:\.[0-9]+)?""")
++        val release = Regex("thunder/${validSlug.pattern}-chapter-[0-9]+(?:-[0-9]+)?")
++        val comicTypes = setOf("manga", "manhua", "manhwa")
++        val dateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH)
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Webtoon.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Webtoon.kt
+new file mode 100644
+index 00000000..a4b721a9
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Webtoon.kt
+@@ -0,0 +1,129 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import keiyoushi.utils.parseAs
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonObject
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import org.jsoup.nodes.Document
++import org.jsoup.parser.Parser
++import java.time.Instant
++import java.time.ZoneOffset
++
++internal class Webtoon(
++    private val get: suspend (String) -> Document?,
++    private val getJson: suspend (HttpUrl) -> JsonObject,
++) : ChapterProvider {
++    override val key = "webtoon"
++    override val label = "WEBTOON"
++
++    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++        val existing = saved.map { chapterLink(it) }
++        val ids = existing.map { it.queryParameter("title_no") }.distinct()
++        check(ids.size <= 1) { "Saved WEBTOON episodes belong to different series" }
++        val id = ids.singleOrNull() ?: lookup(title) ?: return emptyList()
++        val endpoint = "https://m.webtoons.com/api/v1/webtoon/$id/episodes?pageSize=99999".toHttpUrl()
++        val response = getJson(endpoint).parseAs<Response>()
++        check(response.success && response.result.nextCursor == 0) { "Incomplete WEBTOON episode list" }
++        val now = System.currentTimeMillis()
++        val episodes = response.result.episodeList.filter { it.available(now) }
++        val first = episodes.minOfOrNull { it.exposureDateMillis } ?: return emptyList()
++        // An English edition may appear years after the original, never years before it.
++        if (title.year != null && Instant.ofEpochMilli(first).atZone(ZoneOffset.UTC).year + 1 < title.year) return emptyList()
++        val stored = existing.associateBy { it.queryParameter("episode_no") }
++        return episodes.distinctBy { it.episodeNo }.sortedByDescending { it.episodeNo }.map { episode ->
++            val link = viewer(HOST + episode.viewerLink)
++            val number = episode.episodeNo.toString()
++            check(link.queryParameter("title_no") == id && link.queryParameter("episode_no") == number) {
++                "WEBTOON returned a different series or episode"
++            }
++            SChapter.create().apply {
++                url = key + (stored[number] ?: link).toString().removePrefix(HOST)
++                name = Parser.unescapeEntities(episode.episodeTitle, false)
++                chapter_number = episodeNumber.find(name)?.groupValues?.get(1)?.toFloatOrNull() ?: episode.episodeNo.toFloat()
++                scanlator = "Official"
++                date_upload = episode.exposureDateMillis
++            }
++        }
++    }
++
++    private suspend fun lookup(title: ComicKTitle): String? {
++        if (title.format != null && title.format != "manhwa") return null
++        val terms = title.searchNames
++        val names = terms.map { it.normalized() }.filter(String::isNotEmpty).toSet()
++        for (term in terms.take(2)) {
++            val search = "$HOST/en/search".toHttpUrl().newBuilder().addQueryParameter("keyword", term).build()
++            val document = get(search.toString()) ?: continue
++            val matches = document.select(".webtoon_list a[data-webtoon-type=WEBTOON]").mapNotNull { card ->
++                val name = card.selectFirst(".title")?.text() ?: return@mapNotNull null
++                if (name.normalized() !in names) return@mapNotNull null
++                val id = card.attr("data-title-no").toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
++                val link = search.resolve(card.attr("href")) ?: return@mapNotNull null
++                if (link.host != search.host || !link.encodedPath.startsWith("/en/") || link.queryParameter("title_no") != id.toString()) return@mapNotNull null
++                id.toString()
++            }.distinct()
++            if (matches.isNotEmpty()) return matches.singleOrNull()
++        }
++        return null
++    }
++
++    override fun webUrl(chapter: SChapter) = chapterLink(chapter).toString()
++
++    private fun chapterLink(chapter: SChapter): HttpUrl {
++        require(chapter.url.startsWith("$key/en/")) { "Invalid WEBTOON chapter link" }
++        return viewer(HOST + chapter.url.removePrefix(key))
++    }
++
++    private fun viewer(url: String): HttpUrl {
++        val link = url.toHttpUrl()
++        require(
++            link.toString().startsWith("$HOST/en/") && link.encodedPath.endsWith("/viewer") &&
++                listOf("title_no", "episode_no").all { (link.queryParameterValues(it).singleOrNull()?.toIntOrNull() ?: 0) > 0 },
++        ) { "Invalid WEBTOON viewer link" }
++        return link
++    }
++
++    override suspend fun pages(chapter: SChapter): List<Page> {
++        val expected = chapterLink(chapter)
++        val document = get(expected.toString()) ?: return emptyList()
++        document.selectFirst("link[rel=canonical]")?.let {
++            val actual = viewer(it.attr("href"))
++            check(listOf("title_no", "episode_no").all { key -> actual.queryParameter(key) == expected.queryParameter(key) }) {
++                "WEBTOON opened a different episode"
++            }
++        }
++        return document.select("div#_imageList > img[data-url]").mapIndexed { index, image ->
++            val url = image.attr("data-url").toHttpUrlOrNull()
++            check(url != null && url.isHttps && url.host == "webtoon-phinf.pstatic.net") { "Invalid WEBTOON page image" }
++            Page(index, imageUrl = url.toString())
++        }
++    }
++
++    private fun String.normalized() = lowercase().filter(Char::isLetterOrDigit)
++
++    @Serializable
++    private class Response(val success: Boolean, val result: Result)
++
++    @Serializable
++    private class Result(val episodeList: List<Episode>, val nextCursor: Int)
++
++    @Serializable
++    private class Episode(
++        val episodeNo: Int,
++        val episodeTitle: String,
++        val viewerLink: String? = null,
++        val exposureDateMillis: Long,
++        private val isPaid: Boolean = false,
++        private val isLocked: Boolean = false,
++    ) {
++        fun available(now: Long) = !isPaid && !isLocked && !viewerLink.isNullOrBlank() && exposureDateMillis in 1..now
++    }
++
++    private companion object {
++        const val HOST = "https://www.webtoons.com"
++        val episodeNumber = Regex("""^(?:ep(?:isode)?|ch(?:apter)?)\.?\s*(\d+(?:\.\d+)?)\b""", RegexOption.IGNORE_CASE)
++    }
 +}
 diff --git a/src/en/comix/assets/chapter_list.js b/src/en/comix/assets/chapter_list.js
 index d7dad967..a794f1bc 100644

@@ -2,7 +2,12 @@ package eu.kanade.tachiyomi.extension.en.comickreader
 
 import eu.kanade.tachiyomi.source.model.SChapter
 import kotlinx.serialization.json.*
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.jsoup.nodes.Document
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import java.io.File
@@ -15,14 +20,25 @@ suspend fun main(args: Array<String>) {
     val json = Json { ignoreUnknownKeys = true }
     val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
     var count = 0
-    val koma = KomaScans { url ->
-        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+    val useComix = System.getenv("COMICK_SKIP_COMIX") != "1"
+    fun req(url: HttpUrl) = Request.Builder().url(url).header("Referer", "https://" + url.host + "/")
+    suspend fun document(url: String): Document? = withContext(Dispatchers.IO) {
+        client.newCall(req(url.toHttpUrl()).build()).execute().use { response ->
             if (response.code == 404) null else {
-                check(response.isSuccessful) { "KOMA returned HTTP " + response.code }
-                Jsoup.parse(response.body.string(), url)
+                check(response.isSuccessful) { "$url returned HTTP " + response.code }
+                Jsoup.parse(response.body.string(), response.request.url.toString())
             }
         }
     }
+    suspend fun siteJson(url: HttpUrl): JsonObject = withContext(Dispatchers.IO) {
+        client.newCall(req(url).header("Accept","application/json").build()).execute().use { response ->
+            check(response.isSuccessful) { "$url returned HTTP " + response.code }
+            json.parseToJsonElement(response.body.string()).jsonObject
+        }
+    }
+    val koma = KomaScans(::document)
+    val providers = listOf(koma, MangaRead(::document), Scanlator(::document), MangaDex(::siteJson), Webtoon(::document, ::siteJson))
+    val samples = mutableSetOf<String>()
     val catalog = ComicKCatalog("suggestive", request = { url ->
         if (count++ > 0) Thread.sleep(650)
         val req = Request.Builder().url(url)
@@ -33,6 +49,7 @@ suspend fun main(args: Array<String>) {
             json.decodeFromString<List<ComicKTitle>>(response.body.string())
         }
     }, searchReader = { q ->
+        check(useComix)
         checkNotNull(directory)
         val file = directory.resolve("compare-comix.li-search-$q.json")
         val rows = json.parseToJsonElement(file.readText()).jsonObject.getValue("result").jsonObject.getValue("items")
@@ -50,7 +67,7 @@ suspend fun main(args: Array<String>) {
         } else {
             listOf(SChapter.create().apply { url = "title/$id-series/123-chapter-1" })
         }
-    }, readKoma = koma::chapters, verifyLatest = { chapter ->
+    }, providers = providers, useComix = useComix, verifyLatest = { chapter ->
         val pages = koma.pages(chapter)
         val url = checkNotNull(pages.first().imageUrl)
         client.newCall(Request.Builder().url(url).head().build()).execute().use {
@@ -80,22 +97,36 @@ suspend fun main(args: Array<String>) {
             if (directory != null) {
                 val updated = catalog.update(row, emptyList(), fetchDetails = true, fetchChapters = true)
                 val expected = case.jsonObject.getValue("expectedHid").jsonPrimitive.content
-                check(updated.manga.memo.getValue("comicKComixId").jsonPrimitive.content == expected)
+                if (useComix) check(updated.manga.memo.getValue("comicKComixId").jsonPrimitive.content == expected)
                 val rows = updated.chapters
-                val extras = rows.filter { it.url.startsWith("koma/") }
-                val latest = extras.maxByOrNull { it.chapter_number } ?: error("KOMA was not matched for $q")
-                val pages = koma.pages(latest)
-                client.newCall(Request.Builder().url(checkNotNull(pages.first().imageUrl)).build()).execute().use {
-                    check(it.isSuccessful && it.body.contentType()?.type == "image" && it.body.bytes().size > 1000)
+                check(rows.isNotEmpty() && rows.map { it.url }.toSet().size == rows.size)
+                check(useComix || rows.none { it.providerKey() == "title" })
+                val bySource = rows.groupBy { it.providerKey() }
+                val latest = rows.first().chapter_number
+                println("$q " + bySource.mapValues { it.value.size } + " highest " + latest +
+                    " choices " + rows.filter { it.chapter_number == latest }.map { it.name })
+                for ((key, site) in bySource) {
+                    if (key == "title") continue
+                    val chapter = site.first()
+                    val provider = checkNotNull(providers.forChapter(chapter))
+                    check(provider.webUrl(chapter).startsWith("https://"))
+                    check(site.all { it.name.endsWith(" · " + provider.label) })
+                    if (!samples.add(key) && !(key == "mangaread" && expected == "eqyg")) continue
+                    val pages = provider.pages(chapter)
+                    check(pages.isNotEmpty()) { "Missing pages for " + provider.webUrl(chapter) }
+                    val url = checkNotNull(pages.first().imageUrl)
+                    val image = Request.Builder().url(url)
+                    if (key == "webtoon") image.header("Referer", "https://www.webtoons.com/")
+                    if (key == "mangaread") image.header("Referer", "https://www.mangaread.org/")
+                    if (key == "mangadex") image.header("Referer", "https://mangadex.org/")
+                    client.newCall(image.build()).execute().use {
+                        check(it.isSuccessful && it.body.contentType()?.type == "image" && it.body.bytes().size > 1000) { "Image failed on $key " + it.code }
+                        println("Opened " + chapter.name + " pages=" + pages.size + " first image HTTP " + it.code)
+                    }
                 }
-                val options = rows.filter { it.chapter_number == latest.chapter_number }
-                check(options.map { it.url }.toSet().size == options.size)
-                println("Matched $q to $expected with a working cover, " +
-                    (rows.size - extras.size) + " COMIX and " + extras.size + " KOMA releases, " +
-                    latest.name + " has " + pages.size + " pages and a valid first image. Versions " +
-                    options.map { it.scanlator })
             }
         }
+        if (directory != null) check(samples == providers.map { it.key }.toSet()) { "Tested readers $samples" }
     } finally {
         client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdown()

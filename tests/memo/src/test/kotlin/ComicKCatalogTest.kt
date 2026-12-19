@@ -27,6 +27,14 @@ class ComicKCatalogTest {
     private val examples = Json { ignoreUnknownKeys = true }.decodeFromString<List<Example>>(
         checkNotNull(javaClass.getResource("/comick-matches.json")).readText(),
     )
+    private fun sites(read: suspend (ComicKTitle, List<SChapter>) -> List<SChapter>) = listOf(object : ChapterProvider {
+        override val key = "koma"
+        override val label = "KOMA Scans"
+        override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>) = read(title, saved)
+        override fun webUrl(chapter: SChapter) = error("Unexpected web URL")
+        override suspend fun pages(chapter: SChapter) = error("Unexpected page load")
+    })
+
     private val gallery = examples.single { it.expectedHid == "20m22" }
 
     private fun chapter(hid: String, number: Int) = SChapter(number.toFloat(), JsonObject(emptyMap())).apply {
@@ -278,7 +286,7 @@ class ComicKCatalogTest {
             { gallery.candidates }, { _, saved ->
                 assertTrue(saved.none { it.url.startsWith("koma/") })
                 listOf(old)
-            }, { _, saved ->
+            }, sites { _, saved ->
                 assertTrue(saved.none { it.url.startsWith("title/") })
                 listOf(first, also)
             }, { checks++; available })
@@ -296,11 +304,11 @@ class ComicKCatalogTest {
         val saved = chapter("20m22", 17)
         val new = chapter("20m22", 18).apply { url = "koma/gallery/chapter-18" }
         val source = ComicKCatalog("suggestive", { error("Cached") }, { error("Mapped") },
-            { _, _ -> throw java.io.IOException("Offline") }, { _, _ -> listOf(new) })
+            { _, _ -> throw java.io.IOException("Offline") }, sites { _, _ -> listOf(new) })
         val update = runSuspend { source.update(gallery.catalog.toManga(), listOf(saved), false, true) }
         assertEquals(listOf(new, saved), update.chapters)
         val failed = ComicKCatalog("suggestive", { error("Cached") }, { error("Mapped") },
-            { _, _ -> throw java.io.IOException("Offline") }, { _, _ -> throw java.io.IOException("Offline") })
+            { _, _ -> throw java.io.IOException("Offline") }, sites { _, _ -> throw java.io.IOException("Offline") })
         assertThrows(java.io.IOException::class.java) {
             runSuspend { failed.update(update.manga, update.chapters, false, true) }
         }
@@ -309,7 +317,7 @@ class ComicKCatalogTest {
     @Test fun komaWorksWhenComixHasNoMatch() {
         val new = chapter("20m22", 18).apply { url = "koma/gallery/chapter-18" }
         val source = ComicKCatalog("suggestive", { error("Cached") }, { emptyList() },
-            { _, _ -> error("Unmatched") }, { _, _ -> listOf(new) })
+            { _, _ -> error("Unmatched") }, sites { _, _ -> listOf(new) })
         val update = runSuspend { source.update(gallery.catalog.toManga(), emptyList(), false, true) }
         assertEquals(listOf(new), update.chapters)
         assertFalse("comicKComixId" in update.manga.memo)

@@ -6,8 +6,11 @@ import keiyoushi.utils.tryParse
 import org.jsoup.nodes.Document
 import kotlin.time.Instant
 
-internal class KomaScans(private val get: suspend (String) -> Document?) {
-    suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
+internal class KomaScans(private val get: suspend (String) -> Document?) : ChapterProvider {
+    override val key = "koma"
+    override val label = "KOMA Scans"
+
+    override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
         val candidates = setOf(title.slug.replace(comicKPrefix, ""), title.displayTitle.slug())
         val savedSlug = saved.firstOrNull()?.url?.substringAfter("koma/")?.substringBefore('/')
         val names = title.searchNames.map { it.slug() }.filter(String::isNotEmpty).toSet()
@@ -77,12 +80,12 @@ internal class KomaScans(private val get: suspend (String) -> Document?) {
         return chapters
     }
 
-    fun webUrl(chapter: SChapter): String {
+    override fun webUrl(chapter: SChapter): String {
         require(release.matches(chapter.url)) { "Invalid KOMA Scans chapter link" }
         return "$HOST/en/read/" + chapter.url.removePrefix("koma/")
     }
 
-    suspend fun pages(chapter: SChapter): List<Page> {
+    override suspend fun pages(chapter: SChapter): List<Page> {
         val url = webUrl(chapter)
         val doc = get(url) ?: return emptyList()
         val canonical = doc.selectFirst("link[rel=canonical]")?.attr("href")

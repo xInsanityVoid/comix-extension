@@ -35,7 +35,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okio.Buffer
 import org.json.JSONObject
+import org.jsoup.nodes.Document
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
@@ -51,15 +53,42 @@ abstract class ComicK :
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
-    private val koma = KomaScans { url ->
-        client.get(url, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
+    private val siteClient by lazy {
+        client.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
+    }
+
+    private fun siteHeaders(url: HttpUrl) = headersBuilder()
+        .removeAll("Origin")
+        .removeAll("Referer")
+        .set("Referer", "https://" + url.host + "/")
+        .build()
+
+    private suspend fun document(url: String): Document? {
+        val address = url.toHttpUrl()
+        return siteClient.get(address, siteHeaders(address), CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
             when {
                 response.code == 404 -> null
-                !response.isSuccessful -> throw IOException("KOMA returned HTTP " + response.code)
+                !response.isSuccessful -> throw IOException(address.host + " returned HTTP " + response.code)
                 else -> response.asJsoup()
             }
         }
     }
+
+    private suspend fun siteJson(url: HttpUrl): JsonObject {
+        val requestHeaders = siteHeaders(url).newBuilder().set("Accept", "application/json").build()
+        return siteClient.get(url, requestHeaders, CacheControl.FORCE_NETWORK).parseAs()
+    }
+
+    private val koma = KomaScans(::document)
+    private val readers = listOf(
+        koma,
+        MangaRead(::document),
+        MangaDex(::siteJson),
+        Scanlator(::document),
+        Webtoon(::document, ::siteJson),
+    )
+
+    private fun enabled(key: String) = preferences.getBoolean(SITE_PREF + key, true)
 
     private fun catalog() = ComicKCatalog(
         maxRating = preferences.contentRating(),
@@ -81,7 +110,8 @@ abstract class ComicK :
             browseResults(url).result.items
         },
         readChapters = ::readComix,
-        readKoma = koma::chapters,
+        providers = readers.filter { enabled(it.key) },
+        useComix = enabled("title"),
         verifyLatest = ::hasFirstImage,
     )
 
@@ -89,7 +119,7 @@ abstract class ComicK :
         return try {
             val image = koma.pages(chapter).firstOrNull()?.imageUrl ?: return false
             val request = Request.Builder().url(image).head().cacheControl(CacheControl.FORCE_NETWORK).build()
-            client.newCall(request).await().use { it.code != 404 && it.code != 410 }
+            siteClient.newCall(request).await().use { it.code != 404 && it.code != 410 }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: IOException) {
@@ -102,10 +132,8 @@ abstract class ComicK :
         .addInterceptor(::altHostFallback)
         .addInterceptor { chain ->
             val request = chain.request()
-            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
-                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures" ||
-                request.url.host == "komascans.com" || request.url.host.endsWith(".komascans.com")
-            ) {
+            // Image-path retries belong exclusively to pages built by the COMIX reader.
+            if (request.url.fragment != COMIX_IMAGE) {
                 return@addInterceptor chain.proceed(request)
             }
 
@@ -128,7 +156,11 @@ abstract class ComicK :
         }
         .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
         .rateLimit(2) { it.host == "komascans.com" }
-        .rateLimit(5)
+        .rateLimit(3) { it.host == "api.mangadex.org" }
+        .rateLimit(2) { it.host == "www.mangaread.org" }
+        .rateLimit(2) { it.host == "en-thunderscans.com" }
+        .rateLimit(2) { it.host.endsWith(".webtoons.com") }
+        .rateLimit(5) { it.host !in SITE_HOSTS }
 
     private val baseUrlHost get() = baseUrl.toHttpUrl().host
 
@@ -353,11 +385,8 @@ abstract class ComicK :
         ).parseAs<SearchResponse>()
     }
 
-    override fun getChapterUrl(chapter: SChapter) = if (chapter.url.startsWith("koma/")) {
-        koma.webUrl(chapter)
-    } else {
-        "$baseUrl/${chapter.url}"
-    }
+    override fun getChapterUrl(chapter: SChapter) = readers.forChapter(chapter)?.webUrl(chapter)
+        ?: "$baseUrl/${chapter.url}"
 
     private suspend fun getWebViewChapterList(
         manga: SManga,
@@ -411,16 +440,19 @@ abstract class ComicK :
     // Comix image domains block any image requests with Referer/Origin
     override fun imageRequest(page: Page): Request {
         val imageUrl = page.imageUrl ?: return super.imageRequest(page)
-        val requestHeaders = headersBuilder()
-            .removeAll("Origin")
-            .removeAll("Referer")
-            .build()
-        return GET(imageUrl, requestHeaders)
+        val builder = headersBuilder().removeAll("Origin").removeAll("Referer")
+        val host = imageUrl.toHttpUrl().host
+        when {
+            host.endsWith(".pstatic.net") -> builder.set("Referer", "https://www.webtoons.com/")
+            host.endsWith(".mangaread.org") -> builder.set("Referer", "https://www.mangaread.org/")
+            host.endsWith(".mangadex.network") || host.endsWith(".mangadex.org") -> builder.set("Referer", "https://mangadex.org/")
+        }
+        return GET(imageUrl, builder.build())
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        if (chapter.url.startsWith("koma/")) {
-            return koma.pages(chapter).ifEmpty { throw IOException("KOMA Scans has no pages for this release yet.") }
+        readers.forChapter(chapter)?.let { provider ->
+            return provider.pages(chapter).ifEmpty { throw IOException(provider.label + " has no pages for this release yet.") }
         }
         val chapterId = chapter.releaseId() ?: throw Exception("Could not find the chapter id")
         val chapterUrl = getChapterUrl(chapter)
@@ -459,7 +491,7 @@ abstract class ComicK :
                     addQueryParameter("v3", null)
                 }
                 val altHosts = pages.altHosts(full.host, index)
-                if (altHosts.isNotEmpty()) fragment(ALT_HOSTS_FRAGMENT + altHosts.joinToString(","))
+                fragment(if (altHosts.isEmpty()) COMIX_IMAGE else ALT_HOSTS_FRAGMENT + altHosts.joinToString(","))
             }.build().toString()
             Page(index, imageUrl = url)
         }
@@ -587,6 +619,16 @@ abstract class ComicK :
         pathSegments[4] == "chapters"
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        val sites = listOf("title" to "COMIX") + readers.map { it.key to it.label }
+        for ((id, site) in sites) {
+            SwitchPreferenceCompat(screen.context).apply {
+                key = SITE_PREF + id
+                title = "Include $site"
+                summary = "Show releases from $site on the next chapter refresh."
+                setDefaultValue(true)
+            }.let(screen::addPreference)
+        }
+
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_INCREMENTAL
             title = "Faster COMIX refreshes"
@@ -610,8 +652,18 @@ abstract class ComicK :
         private const val PREF_CONTENT_RATING = "pref_content_rating"
         private const val PREF_INCREMENTAL = "comick_incremental_releases"
         private const val DEFAULT_CONTENT_RATING = "suggestive"
-        private const val WEBVIEW_TIMEOUT_SECONDS = 120L
-        private const val DATA_REQUEST_WAIT_SECONDS = 60L
+        private const val SITE_PREF = "comick_reader_"
+        private const val COMIX_IMAGE = "comix-image"
+        private val SITE_HOSTS = setOf(
+            "api.mangadex.org",
+            "www.mangaread.org",
+            "komascans.com",
+            "en-thunderscans.com",
+            "www.webtoons.com",
+            "m.webtoons.com",
+        )
+        private const val WEBVIEW_TIMEOUT_SECONDS = 12L
+        private const val DATA_REQUEST_WAIT_SECONDS = 15L
         private const val SCRIPT_RETRY_INTERVAL_MS = 100L
         private const val MAX_CHAPTER_PAGES = 1000
         private const val CHAPTER_LIST_RESUME_PREFIX = "chapterListResume_"
