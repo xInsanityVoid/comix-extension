@@ -183,6 +183,7 @@ abstract class Comix :
         val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
         val searchResponse = runInWebView(
             url = url.joinBrowseParameters().toString(),
+            operation = "browse results",
             buildScript = { passPayloadName ->
                 """
                     (function () {
@@ -389,7 +390,7 @@ abstract class Comix :
         val cacheKey = "$type\u0000${name.lowercase()}"
         synchronized(tagIdCache) { tagIdCache[cacheKey] }?.let { return it }
 
-        val payload = runInWebView("$baseUrl/browse") { passPayloadName, rejectName, _ ->
+        val payload = runInWebView("$baseUrl/browse", "tag search") { passPayloadName, rejectName, _ ->
             "(${asset("tags_search.js")})(${asset("site_api.js")}, " +
                 "${JSONObject.quote(type)}, ${JSONObject.quote(name)}, " +
                 "window.$passPayloadName, window.$rejectName);"
@@ -486,6 +487,7 @@ abstract class Comix :
     private suspend fun navigateForQueries(url: String): JsonObject {
         val payload = runInWebView(
             url = url,
+            operation = "title details",
             buildScript = { passPayloadName ->
                 """
                 (function () {
@@ -559,12 +561,13 @@ abstract class Comix :
         val resume = readChapterListResume(mangaId)
         val payload = runInWebView(
             url = getMangaUrl(manga),
+            operation = "chapter list",
             isDataRequest = { it.isChapterListRequest() },
             onProgress = { saveChapterListResume(mangaId, it) },
         ) { passPayloadName, _, progressName ->
             "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
                 "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
-                "$MAX_CHAPTER_PAGES, window.$passPayloadName, state => window.$progressName.post(state || \"\"), $resume);"
+                "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
         }
         return payload.parseAs<ChapterList>()
     }
@@ -674,11 +677,29 @@ abstract class Comix :
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterId = chapter.chapterId() ?: throw Exception("Could not find the chapter id")
-        val payload = runInWebView(getChapterUrl(chapter), { it.isChapterPagesRequest() }) { passPayloadName, rejectName, _ ->
-            "(${asset("chapter_pages.js")})(${asset("site_api.js")}, $chapterId, window.$passPayloadName, window.$rejectName);"
-        }
+        val chapterUrl = getChapterUrl(chapter)
+        suspend fun load(url: String): ChapterPages? = runInWebView(
+            url = url,
+            operation = "chapter pages",
+            isDataRequest = { it.isChapterPagesRequest() },
+        ) { passPayloadName, rejectName, progressName ->
+            "(${asset("chapter_pages.js")})(${asset("site_api.js")}, $chapterId, window.$passPayloadName, window.$rejectName, () => window.$progressName.post('0'));"
+        }.parseAs()
 
-        return buildPages(payload.parseAs())
+        // A reader navigation fetches these pages itself. The parent title has the same client.
+        val pages = readerTitleUrl(chapterUrl, chapterId)?.let { load(it) }
+            ?: load(chapterUrl)
+            ?: throw Exception("Could not load the site's chapter request client")
+        return buildPages(pages)
+    }
+
+    private fun readerTitleUrl(chapterUrl: String, chapterId: Int): String? {
+        val url = chapterUrl.toHttpUrlOrNull() ?: return null
+        val path = url.pathSegments
+        if (path.size != 3 || path[0] != "title" || path[1].isBlank() || !path[2].startsWith("$chapterId-chapter-")) {
+            return null
+        }
+        return url.newBuilder().removePathSegment(2).query(null).fragment(null).build().toString()
     }
 
     private fun buildPages(pages: ChapterPages): List<Page> {
@@ -703,6 +724,7 @@ abstract class Comix :
     @OptIn(NativeWebViewApi::class)
     private suspend fun runInWebView(
         url: String,
+        operation: String,
         isDataRequest: ((HttpUrl) -> Boolean)? = null,
         buildScript: ((passPayloadName: String) -> String)? = null,
         onProgress: (String) -> Unit = {},
@@ -710,7 +732,8 @@ abstract class Comix :
     ): String {
         val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
         val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
-        val dataRequests = AtomicInteger()
+        // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
+        val requestedPage = AtomicInteger(-1)
         val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
         return runWebView(timeout = Duration.INFINITE) {
             userAgent = headers["User-Agent"].orEmpty()
@@ -732,7 +755,7 @@ abstract class Comix :
                     return@interceptRequest WebResourceResponse("text/html", "utf-8", page.byteInputStream())
                 }
                 val isData = isDataRequest?.invoke(requestUrl) == true
-                if (isData) dataRequests.incrementAndGet()
+                if (isData) requestedPage.compareAndSet(-1, 0)
                 if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
                 if (isData || requestUrl.encodedPath.startsWith(WAF_PATH)) {
                     timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
@@ -754,7 +777,11 @@ abstract class Comix :
             // Some hosts do not intercept WebView traffic; paging progress keeps long walks alive too.
             jsBridge(progressName) {
                 timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
-                onProgress(it)
+                if (it.startsWith("{")) {
+                    onProgress(it)
+                } else {
+                    it.toIntOrNull()?.let(requestedPage::set)
+                }
             }
             val siteOrigin = url.toHttpUrl().run { "$scheme://$host" }
             // Refuse the site's first-tap ad window
@@ -767,12 +794,7 @@ abstract class Comix :
             }
             poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
                 if (System.nanoTime() >= timeoutDeadline.get()) {
-                    val message = when {
-                        isDataRequest == null -> "Timed out waiting for WebView"
-                        dataRequests.get() == 0 -> "Site never requested the data"
-                        else -> "Nothing read from ${dataRequests.get()} site requests"
-                    }
-                    reject(Exception(message))
+                    reject(Exception(timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())))
                 } else if (captureScript != null) {
                     evaluateJs(captureScript)
                 }
@@ -780,6 +802,7 @@ abstract class Comix :
 
             // The site's current build flags foreign inline head scripts, so inject with no element left behind
             val startFlagName = "window.${randomName()}"
+            val previewScript = if (isDataRequest != null) asset("skip_preview.js") else ""
             val bootstrapScript = """
                 (() => {
                 if (window.top !== window || $startFlagName) return;
@@ -788,6 +811,7 @@ abstract class Comix :
                 try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                 window.$passPayloadName = payload => window.$bridgeName.post(payload);
                 window.$rejectName = message => window.$errorBridgeName.post(message);
+                $previewScript
                 ${captureScript.orEmpty()}
                 ${pageScript(passPayloadName, rejectName, progressName)}
                 })();
@@ -795,6 +819,12 @@ abstract class Comix :
             injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
             loadUrl(url)
         }
+    }
+
+    private fun timeoutMessage(operation: String, host: String, page: Int): String = when {
+        page > 0 -> "Timed out loading $operation page $page on $host. Refresh to retry."
+        page == 0 -> "Timed out waiting for $operation on $host. Refresh to retry."
+        else -> "Timed out opening $operation on $host. Check the site in WebView."
     }
 
     private fun randomName() = (1..(10..20).random())

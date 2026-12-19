@@ -1,7 +1,7 @@
-(siteApi, chapterId, pass, reject) => {
+(siteApi, chapterId, pass, reject, progress = () => {}) => {
     const findChapter = siteApi((members, isGet) => {
-        const get = members.map((member) => member.value).find(isGet);
-        return get ? (id, params) => get(`/chapters/${id}`, { params }) : null;
+        const member = members.find((member) => isGet(member.value));
+        return member ? member.value.bind(member.owner) : null;
     });
     const isPages = (value) => value &&
         Array.isArray(value.items) &&
@@ -9,9 +9,11 @@
         value.items.every((item) => item && typeof item.url === "string");
 
     const read = async () => {
-        const chapter = await findChapter();
-        if (!chapter) return reject("Could not find the site's chapter API");
-        const result = await chapter(chapterId);
+        const get = await findChapter();
+        // Only failed discovery can fall back to the reader route. Never repeat a failed GET.
+        if (!get) return pass("null");
+        progress();
+        const result = await get(`/chapters/${chapterId}`, {});
         // The site's reader takes the pages either as an object or as a bare array
         const pages = [result, ...Object.values(result || {})]
             .map((value) => Array.isArray(value) ? { items: value } : value)
@@ -24,6 +26,6 @@
         const status = e && e.response && e.response.status;
         reject(`Chapter pages failed: ${status ? `HTTP ${status}` : e && e.message || e}`);
     });
-    if (document.readyState === "complete") start();
-    else window.addEventListener("load", start, { once: true });
+    if (document.readyState !== "loading") start();
+    else document.addEventListener("DOMContentLoaded", start, { once: true });
 }

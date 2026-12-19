@@ -18,7 +18,7 @@ async function read({
     idOffset = 0,
 } = {}) {
     let now = clock;
-    const requests = [], delays = [], progress = [], checkpoints = [], events = [];
+    const requests = [], delays = [], progress = [], checkpoints = [], events = [], pageNumbers = [];
     const context = vm.createContext({
         Date: { now: () => now },
         document: {
@@ -56,9 +56,12 @@ async function read({
         },
         known,
         maxPages,
-        progress: state => {
+        progress: (state, page) => {
             if (state) checkpoints.push(JSON.parse(state));
-            else progress.push(now);
+            else {
+                progress.push(now);
+                pageNumbers.push(page);
+            }
         },
         noGet,
         resume,
@@ -76,8 +79,16 @@ async function read({
         context.pass = payload => resolve(JSON.parse(payload));
         vm.runInContext(`(${source})(siteApi,known,'abc','/title/abc-',maxPages,pass,progress,resume)`, context);
     });
-    return { result, requests, delays, progress, checkpoints, events };
+    return { result, requests, delays, progress, checkpoints, events, pageNumbers };
 }
+test('timeout progress identifies the failed page separately from saved checkpoints', async () => {
+    const { pageNumbers, checkpoints } = await read({ failPage: 3 });
+    assert.deepEqual(pageNumbers, [1, 2, 3]);
+    assert.deepEqual(checkpoints.map(state => state.nextPage), [2, 3]);
+    const resume = checkpoints.at(-1);
+    const resumed = await read({ resume, clock: resume.savedAt + 1000 });
+    assert.deepEqual(resumed.pageNumbers, [1, 3]);
+});
 test('fetches all pages without layout or native input',async()=>{
   const {result,requests,delays,progress}=await read();
   assert.equal(result.complete,true);assert.equal(result.chapters.length,243);assert.deepEqual(requests,[1,2,3]);

@@ -61,14 +61,19 @@ val generateRoutingHarness = tasks.register("generateRoutingHarness") {
         val start = source.indexOf("    private fun isComixHost(")
         val end = source.indexOf("    private fun HttpUrl.isChapterPagesRequest()", start)
         check(start >= 0 && end > start) { "Could not locate the production URL/header helpers" }
+        val title = source.substring(source.indexOf("    private fun readerTitleUrl("), source.indexOf("    private fun buildPages("))
+        val timeout = source.substring(source.indexOf("    private fun timeoutMessage("), source.indexOf("    private fun randomName("))
         generatedRouting.get().asFile.apply {
             parentFile.mkdirs()
             writeText("""
                 package eu.kanade.tachiyomi.extension.en.comix
+                import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
                 class RoutingHarness {
+                    fun title(url: String, id: Int) = readerTitleUrl(url, id)
+                    fun timeout(operation: String, host: String, page: Int) = timeoutMessage(operation, host, page)
                     fun acceptsHost(host: String, selectedHost: String) = isComixHost(host, selectedHost)
                     fun acceptsHtml(headers: Map<String, String>?) = isHtmlRequest(headers)
-            """.trimIndent() + "\n" + source.substring(start, end) + "}\n")
+            """.trimIndent() + "\n" + title + timeout + source.substring(start, end) + "}\n")
         }
     }
 }

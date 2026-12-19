@@ -1,11 +1,39 @@
 package eu.kanade.tachiyomi.extension.en.comix
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoutingTest {
     private val routing = RoutingHarness()
+
+    @Test fun `reader bootstrap uses only the parent title on the selected mirror`() {
+        for (mirror in listOf("comix.li", "comix.ws")) {
+            val title = "https://$mirror/title/20m22-got-a-gallery-in-the-wild"
+            assertEquals(title, routing.title("$title/12022529-chapter-18?view=1#page-4", 12022529))
+            assertEquals("https://$mirror/title/abc", routing.title("https://$mirror/title/abc/123-chapter-1.5", 123))
+        }
+    }
+
+    @Test fun `legacy or conflicting chapter paths keep the original navigation`() {
+        for (path in listOf("read/abc/123-chapter-1", "title/abc/123", "title/abc/1234-chapter-1", "title/abc", "title//123-chapter-1", "title/abc/123-chapter-1/page")) {
+            assertNull(path, routing.title("https://comix.li/$path", 123))
+        }
+    }
+
+    @Test fun `timeout names the operation and distinguishes waiting for the site from paging`() {
+        val pending = routing.timeout("browse results", "comix.li", -1)
+        assertTrue(pending.contains("browse results on comix.li"))
+        assertTrue(pending.contains("WebView"))
+        val reading = routing.timeout("chapter pages", "comix.ws", 0)
+        assertTrue(reading.contains("chapter pages on comix.ws"))
+        assertFalse(reading.contains("page 0"))
+        val paging = routing.timeout("chapter list", "comix.li", 4)
+        assertTrue(paging.contains("chapter list page 4 on comix.li"))
+        assertTrue(paging.contains("Refresh"))
+    }
 
     @Test fun `current and legacy title links work with either selected mirror`() {
         val mirrors = listOf("comix.li", "www.comix.li", "comix.ws", "www.comix.ws")

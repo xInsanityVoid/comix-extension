@@ -24,7 +24,7 @@
         // Keep pacing in JavaScript too: not every host intercepts WebView requests.
         if (requested) await sleep(2500 + Math.random() * 2500);
         requested = true;
-        progress();
+        progress(null, page);
         let result;
         try {
             result = await get(`/manga/${encodeURIComponent(mangaId)}/chapters`, {
