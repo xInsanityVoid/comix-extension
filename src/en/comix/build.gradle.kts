@@ -6,22 +6,11 @@ plugins {
 
 keiyoushi {
     name = "Comix"
-    versionCode = 72
+    versionCode = 73
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
     source {
-        lang = "en"
-        baseUrl {
-            mirrors(
-                "https://comix.li",
-                "https://comix.ws",
-            )
-        }
-    }
-
-    source {
-        name = "ComicK (via COMIX)"
         lang = "en"
         baseUrl {
             mirrors(

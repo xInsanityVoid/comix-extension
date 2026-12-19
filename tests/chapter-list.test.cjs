@@ -3,7 +3,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
 const source = fs.readFileSync(`${__dirname}/../src/en/comix/assets/chapter_list.js`, 'utf8');
+const comicK = fs.readFileSync(`${__dirname}/../src/en/comickreader/assets/chapter_list.js`, 'utf8');
 async function read({
+    script = source,
     readyState = 'complete',
     total = 243,
     known = [],
@@ -77,10 +79,36 @@ async function read({
     `, context);
     const result = await new Promise(resolve => {
         context.pass = payload => resolve(JSON.parse(payload));
-        vm.runInContext(`(${source})(siteApi,known,'abc','/title/abc-',maxPages,pass,progress,resume)`, context);
+        vm.runInContext(`(${script})(siteApi,known,'abc','/title/abc-',maxPages,pass,progress,resume)`, context);
     });
     return { result, requests, delays, progress, checkpoints, events, pageNumbers };
 }
+
+const archive = Array.from({ length: 243 }, (_, i) => i + 1);
+test('ComicK stops after one page if the new groups and saved IDs cover the archive', async () => {
+    const { result, requests } = await read({ script: comicK, known: archive.slice(4) });
+    assert.deepEqual(requests, [1]);
+    assert.equal(result.partial, true);
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.chapters.slice(0, 4).map(c => c.id), [1, 2, 3, 4]);
+});
+test('ComicK looks beyond the first overlap for missing older translations', async () => {
+    const { result, requests } = await read({ script: comicK, known: archive.filter(id => id !== 217) });
+    assert.deepEqual(requests, [1, 2, 3]);
+    assert.equal(result.partial, false);
+    assert.deepEqual(result.chapters.map(c => c.id), archive);
+});
+test('ComicK rebuilds the list when a previously saved release was removed', async () => {
+    const { result, requests } = await read({ script: comicK, known: archive, total: 242 });
+    assert.deepEqual(requests, [1, 2, 3]);
+    assert.equal(result.partial, false);
+    assert.equal(result.chapters.length, 242);
+});
+test('ComicK reports failed archive checks without presenting a partial list as complete', async () => {
+    const { result } = await read({ script: comicK, known: archive.slice(0, 20), failPage: 2 });
+    assert.equal(result.complete, false);
+    assert.match(result.error, /HTTP 502/);
+});
 test('timeout progress identifies the failed page separately from saved checkpoints', async () => {
     const { pageNumbers, checkpoints } = await read({ failPage: 3 });
     assert.deepEqual(pageNumbers, [1, 2, 3]);

@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.extension.en.comix
+package eu.kanade.tachiyomi.extension.en.comickreader
 
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -24,7 +24,7 @@ class ComicKCatalogTest {
         val available: Int,
     )
 
-    private val examples = Json.decodeFromString<List<Example>>(
+    private val examples = Json { ignoreUnknownKeys = true }.decodeFromString<List<Example>>(
         checkNotNull(javaClass.getResource("/comick-matches.json")).readText(),
     )
     private val gallery = examples.single { it.expectedHid == "20m22" }
@@ -245,5 +245,73 @@ class ComicKCatalogTest {
         assertSame(failure, assertThrows(Exception::class.java) { runSuspend { source.update(manga, known, false, true) } })
         assertSame(before, manga.memo)
         assertEquals(17f, known.single().chapter_number, 0f)
+    }
+
+    @Test fun releasesStayDistinctEvenForSameGroupAndChapterNumber() {
+        val one = Chapter(123, number = 17.5, group = Chapter.ScanlationGroup(10, "Group A"))
+        val two = Chapter(124, number = 17.5, group = Chapter.ScanlationGroup(10, "Group A"))
+        val three = Chapter(125, number = 17.5, group = Chapter.ScanlationGroup(12, "Group B"))
+        val saved = ChapterList(listOf(one, two, one, three), true).releases("20m22", emptyList(), false)
+        assertEquals(listOf(125, 124, 123), saved.knownReleaseIds())
+        assertEquals(listOf("Group B", "Group A", "Group A"), saved.map { it.scanlator })
+        assertEquals(3, saved.map { it.url }.distinct().size)
+        assertEquals(3, saved.map { it.name }.distinct().size)
+        assertTrue(saved.all { it.chapter_number == 17.5f && it.name.contains(it.scanlator!!) })
+        assertTrue(saved.dropLast(1).knownReleaseIds().isEmpty())
+        val newer = Chapter(128, number = 11.0, groupId = 27)
+        val merged = ChapterList(listOf(newer, three), true, partial = true).releases("20m22", saved, true)
+        assertEquals(listOf(125, 124, 123, 128), merged.knownReleaseIds())
+        assertEquals("Group #27", merged.last().scanlator)
+        assertTrue(merged.none { it.name.contains("Group A · Group A") })
+        assertThrows(Exception::class.java) {
+            ChapterList(listOf(newer), false, "failed").releases("20m22", merged, true)
+        }
+    }
+
+    @Test fun combinedEditionsAndMissingImagesRetried() {
+        val old = chapter("20m22", 18)
+        val also = chapter("20m22", 18).apply { url = "koma/gallery/chapter-18" }
+        val first = chapter("20m22", 19).apply { url = "koma/gallery/chapter-19" }
+        var available = false
+        var checks = 0
+        val source = ComicKCatalog("suggestive", { error("Cached match should skip lookup") },
+            { gallery.candidates }, { _, saved ->
+                assertTrue(saved.none { it.url.startsWith("koma/") })
+                listOf(old)
+            }, { _, saved ->
+                assertTrue(saved.none { it.url.startsWith("title/") })
+                listOf(first, also)
+            }, { checks++; available })
+        val one = runSuspend { source.update(gallery.catalog.toManga(), emptyList(), false, true) }
+        assertEquals(listOf(old, also), one.chapters)
+        available = true
+        val two = runSuspend { source.update(one.manga, one.chapters, false, true) }
+        assertEquals(listOf(first, old, also), two.chapters)
+        val three = runSuspend { source.update(two.manga, two.chapters, false, true) }
+        assertEquals(two.chapters, three.chapters)
+        assertEquals(2, checks)
+    }
+
+    @Test fun failedReaderKeepsOldReleasesWhileOtherReaderUpdates() {
+        val saved = chapter("20m22", 17)
+        val new = chapter("20m22", 18).apply { url = "koma/gallery/chapter-18" }
+        val source = ComicKCatalog("suggestive", { error("Cached") }, { error("Mapped") },
+            { _, _ -> throw java.io.IOException("Offline") }, { _, _ -> listOf(new) })
+        val update = runSuspend { source.update(gallery.catalog.toManga(), listOf(saved), false, true) }
+        assertEquals(listOf(new, saved), update.chapters)
+        val failed = ComicKCatalog("suggestive", { error("Cached") }, { error("Mapped") },
+            { _, _ -> throw java.io.IOException("Offline") }, { _, _ -> throw java.io.IOException("Offline") })
+        assertThrows(java.io.IOException::class.java) {
+            runSuspend { failed.update(update.manga, update.chapters, false, true) }
+        }
+    }
+
+    @Test fun komaWorksWhenComixHasNoMatch() {
+        val new = chapter("20m22", 18).apply { url = "koma/gallery/chapter-18" }
+        val source = ComicKCatalog("suggestive", { error("Cached") }, { emptyList() },
+            { _, _ -> error("Unmatched") }, { _, _ -> listOf(new) })
+        val update = runSuspend { source.update(gallery.catalog.toManga(), emptyList(), false, true) }
+        assertEquals(listOf(new), update.chapters)
+        assertFalse("comicKComixId" in update.manga.memo)
     }
 }

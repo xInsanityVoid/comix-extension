@@ -4,6 +4,7 @@ plugins {
 }
 
 val comixSourceDir = providers.gradleProperty("comixSourceDir").orElse("../../src/en/comix/src")
+val comicKSourceDir = file(comixSourceDir.get()).parentFile.parentFile.resolve("comickreader/src")
 val productionSource = file(comixSourceDir.get()).resolve("eu/kanade/tachiyomi/extension/en/comix/Comix.kt")
 val generatedRefresh = layout.buildDirectory.file("generated/refresh/RefreshHarness.kt")
 val generateRefreshHarness = tasks.register("generateRefreshHarness") {
@@ -11,7 +12,7 @@ val generateRefreshHarness = tasks.register("generateRefreshHarness") {
     outputs.file(generatedRefresh)
     doLast {
         val source = productionSource.readText()
-        val start = source.indexOf("    private suspend fun fetchComixUpdate(")
+        val start = source.indexOf("    override suspend fun fetchMangaUpdate(")
         val end = source.indexOf("    private fun JsonObject.mangaDetail()", start)
         check(start >= 0 && end > start) { "Could not locate the production refresh method" }
         generatedRefresh.get().asFile.apply {
@@ -22,7 +23,7 @@ val generateRefreshHarness = tasks.register("generateRefreshHarness") {
                 import eu.kanade.tachiyomi.source.model.*
                 import kotlinx.serialization.json.*
                 class RefreshHarness : RefreshHost() {
-            """.trimIndent() + "\n" + source.substring(start, end).replaceFirst("private suspend fun fetchComixUpdate", "override suspend fun fetchMangaUpdate") + "}\n")
+            """.trimIndent() + "\n" + source.substring(start, end) + "}\n")
         }
     }
 }
@@ -180,14 +181,16 @@ val generateMangaHarness = tasks.register("generateMangaHarness") {
 kotlin {
     jvmToolchain(21)
     sourceSets.main {
-        kotlin.setSrcDirs(listOf("stubs", comixSourceDir.get(), layout.buildDirectory.dir("generated/refresh"), layout.buildDirectory.dir("generated/resume"), layout.buildDirectory.dir("generated/routing"), layout.buildDirectory.dir("generated/pages"), layout.buildDirectory.dir("generated/image"), layout.buildDirectory.dir("generated/tags"), layout.buildDirectory.dir("generated/manga")))
-        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/ComicKCatalog.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
+        kotlin.setSrcDirs(listOf("stubs", comixSourceDir.get(), comicKSourceDir, layout.buildDirectory.dir("generated/refresh"), layout.buildDirectory.dir("generated/resume"), layout.buildDirectory.dir("generated/routing"), layout.buildDirectory.dir("generated/pages"), layout.buildDirectory.dir("generated/image"), layout.buildDirectory.dir("generated/tags"), layout.buildDirectory.dir("generated/manga")))
+        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/ComicKCatalog.kt", "**/KomaScans.kt", "**/ReaderModels.kt", "**/Date.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
     }
 }
 tasks.named("compileKotlin") { dependsOn(generateRefreshHarness, generateResumeHarness, generateRoutingHarness, generatePagesHarness, generateImageHarness, generateTagsHarness, generateMangaHarness) }
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
+    implementation("org.jsoup:jsoup:1.22.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     testImplementation("junit:junit:4.13.2")
 }
 
@@ -201,7 +204,7 @@ tasks.register<JavaExec>("probeImages") {
 tasks.register<JavaExec>("probeComicK") {
     dependsOn("testClasses")
     classpath = sourceSets["test"].runtimeClasspath
-    mainClass.set("eu.kanade.tachiyomi.extension.en.comix.LiveComicKProbeKt")
+    mainClass.set("eu.kanade.tachiyomi.extension.en.comickreader.LiveComicKProbeKt")
     args(providers.gradleProperty("readerCaptures").orElse("").get())
 }
 

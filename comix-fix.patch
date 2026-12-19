@@ -1,3 +1,2529 @@
+diff --git a/src/en/comickreader/assets/chapter_list.js b/src/en/comickreader/assets/chapter_list.js
+new file mode 100644
+index 00000000..131e2d49
+--- /dev/null
++++ b/src/en/comickreader/assets/chapter_list.js
+@@ -0,0 +1,114 @@
++// Read chapter lists using the same site GET client as the chapter reader.
++(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null) => {
++    const PAGE_SIZE = 100;
++    const known = new Set(knownIds);
++    const chapters = [];
++    const isChapter = (item) => item &&
++        typeof item.id === "number" &&
++        typeof item.number === "number" &&
++        typeof item.url === "string" &&
++        item.url.includes(chapterPath);
++    const findGet = siteApi((members, isGet) => {
++        const member = members.find((member) => isGet(member.value));
++        return member ? member.value.bind(member.owner) : null;
++    });
++    const finish = (complete, error, partial = false) => pass(JSON.stringify({ chapters, complete, error, partial }));
++    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++    let requested = false;
++    const readPage = async (get, page) => {
++        // Keep pacing in JavaScript too: not every host intercepts WebView requests.
++        if (requested) await sleep(2500 + Math.random() * 2500);
++        requested = true;
++        progress(null, page);
++        let result;
++        try {
++            result = await get(`/manga/${encodeURIComponent(mangaId)}/chapters`, {
++                params: { page, limit: PAGE_SIZE, order: { created_at: "desc" } },
++            });
++        } catch (error) {
++            const status = error?.response?.status;
++            if (status === 403) {
++                throw new Error("Comix returned HTTP 403. Open the title in WebView, complete any verification, and retry.");
++            }
++            throw new Error(`Chapter page ${page} failed: ${status ? `HTTP ${status}` : error?.message || error}`);
++        }
++        const items = result?.items;
++        const meta = result?.meta;
++        if (!Array.isArray(items) || !items.every(isChapter) || !meta ||
++            meta.page !== page || !Number.isInteger(meta.lastPage) || !Number.isInteger(meta.total)) {
++            throw new Error(`Chapter page ${page} came back in a shape the extension doesn't recognise`);
++        }
++        return result;
++    };
++
++    const walk = async () => {
++        const get = await findGet();
++        if (!get) return finish(false, "Could not load the site's chapter request client");
++        const ids = new Set();
++        let meta;
++        let removed = false;
++        const add = (result) => {
++            chapters.push(...result.items);
++            result.items.forEach((item) => ids.add(item.id));
++            if (meta && result.meta.total < meta.total) removed = true;
++            meta = result.meta;
++        };
++        const first = await readPage(get, 1);
++        add(first);
++        // An older chapter can gain a translation beyond the first overlap. Keep
++        // walking until the saved IDs and the new uploads account for the total.
++        const coversArchive = () => known.size > 0 && !removed && ids.size < meta.total &&
++            new Set([...known, ...ids]).size === meta.total;
++        if (coversArchive()) return finish(true, null, true);
++
++        // A reader can cancel the request before its full walk completes. Recheck page one before
++        // resuming: a changed head or total invalidates the old page offsets and requires a restart.
++        const now = Date.now();
++        const canResume = known.size === 0 && resume && resume.mangaId === mangaId &&
++            resume.pageSize === PAGE_SIZE &&
++            Number.isFinite(resume.savedAt) && now >= resume.savedAt && now - resume.savedAt < 300000 &&
++            resume.total === meta.total && resume.lastPage === meta.lastPage &&
++            Number.isInteger(resume.nextPage) && resume.nextPage >= 2 && resume.nextPage <= meta.lastPage + 1 &&
++            Array.isArray(resume.chapters) && resume.chapters.every(isChapter) &&
++            resume.chapters.length === Math.min((resume.nextPage - 1) * PAGE_SIZE, meta.total) &&
++            new Set(resume.chapters.map((item) => item.id)).size === resume.chapters.length &&
++            first.items.every((item, index) => resume.chapters[index]?.id === item.id);
++        let nextPage = 2;
++        if (canResume) {
++            chapters.push(...resume.chapters.slice(first.items.length));
++            chapters.forEach((item) => ids.add(item.id));
++            nextPage = resume.nextPage;
++        }
++        let savedAt = canResume ? resume.savedAt : now;
++        const save = (nextPage) => {
++            if (known.size === 0) progress(JSON.stringify({
++                mangaId, pageSize: PAGE_SIZE, savedAt, total: meta.total, lastPage: meta.lastPage, nextPage, chapters,
++            }));
++        };
++        save(nextPage);
++        for (let page = nextPage; page <= Math.min(meta.lastPage, maxPages); page++) {
++            const result = await readPage(get, page);
++            add(result);
++            if (coversArchive()) return finish(true, null, true);
++            // Only new progress refreshes the expiry; repeatedly reusing a complete list does not.
++            savedAt = Date.now();
++            save(page + 1);
++        }
++        // Chapters uploaded during the walk, from the top of the list
++        for (let page = 1; ids.size < meta.total && page <= Math.min(meta.lastPage, maxPages); page++) {
++            const result = await readPage(get, page);
++            const overlaps = result.items.some((item) => ids.has(item.id));
++            add(result);
++            if (overlaps) break;
++        }
++        // A chapter removed during the walk moves the rest up a page boundary, skipping one
++        if (removed) return finish(false, "Chapters were removed on the site during the refresh");
++        if (ids.size !== meta.total) return finish(false, `Got ${ids.size} of ${meta.total} chapters`);
++        return finish(true);
++    };
++
++    const start = () => walk().catch((e) => finish(false, e && e.message || String(e)));
++    // Images, ads and other subresources can hold up load long after the API is ready.
++    if (document.readyState !== "loading") start();
++    else document.addEventListener("DOMContentLoaded", start, { once: true });
++}
+diff --git a/src/en/comickreader/assets/chapter_pages.js b/src/en/comickreader/assets/chapter_pages.js
+new file mode 100644
+index 00000000..489d0f80
+--- /dev/null
++++ b/src/en/comickreader/assets/chapter_pages.js
+@@ -0,0 +1,31 @@
++(siteApi, chapterId, pass, reject, progress = () => {}) => {
++    const findChapter = siteApi((members, isGet) => {
++        const member = members.find((member) => isGet(member.value));
++        return member ? member.value.bind(member.owner) : null;
++    });
++    const isPages = (value) => value &&
++        Array.isArray(value.items) &&
++        value.items.length > 0 &&
++        value.items.every((item) => item && typeof item.url === "string");
++
++    const read = async () => {
++        const get = await findChapter();
++        // Only failed discovery can fall back to the reader route. Never repeat a failed GET.
++        if (!get) return pass("null");
++        progress();
++        const result = await get(`/chapters/${chapterId}`, {});
++        // The site's reader takes the pages either as an object or as a bare array
++        const pages = [result, ...Object.values(result || {})]
++            .map((value) => Array.isArray(value) ? { items: value } : value)
++            .find(isPages);
++        if (!pages) return reject("Chapter pages came back in a shape the extension doesn't recognise");
++        pass(JSON.stringify(pages));
++    };
++
++    const start = () => read().catch((e) => {
++        const status = e && e.response && e.response.status;
++        reject(`Chapter pages failed: ${status ? `HTTP ${status}` : e && e.message || e}`);
++    });
++    if (document.readyState !== "loading") start();
++    else document.addEventListener("DOMContentLoaded", start, { once: true });
++}
+diff --git a/src/en/comickreader/assets/site_api.js b/src/en/comickreader/assets/site_api.js
+new file mode 100644
+index 00000000..f2eef4e2
+--- /dev/null
++++ b/src/en/comickreader/assets/site_api.js
+@@ -0,0 +1,256 @@
++// The site's own API client, from the chunks next to the running entry. Every build re-mangles
++// names, so members are resolved by source shape; the selector receives the exported members
++// found so far, each with the object holding it, and returns what it needs.
++//
++// The site also wraps its API objects in proxies that report no keys, so enumeration alone
++// finds nothing behind them. For those, a second pass recovers the member keys and sources
++// from the chunk text and probes each exported object for them; a probed function reports
++// the recovered source as its own, so the shape checks still see the function's text.
++(select) => {
++    // The current API core keeps its request helper private. Capture hidden clients when
++    // they are created, before exports are inspected, and restore Proxy after discovery.
++    const clients = new Set();
++    const originalProxy = window.Proxy;
++    const trackingProxy = new originalProxy(originalProxy, {
++        construct(constructor, args) {
++            const proxy = Reflect.construct(constructor, args);
++            if (args[1] && typeof args[1].ownKeys === "function") clients.add(args[0]);
++            return proxy;
++        },
++    });
++    window.Proxy = trackingProxy;
++    const FIND_TIMEOUT_MS = 10000;
++    const MAX_SOURCE = 6000;
++    const KEYWORDS = new Set([
++        "if", "for", "while", "switch", "catch", "return", "function", "else", "do", "new", "typeof",
++    ]);
++    const isGet = (value) => {
++        const source = typeof value === "function" && String(value);
++        if (!source) return false;
++        if (source.includes(".get(") && source.endsWith(".data")) return true;
++        // The obfuscated API uses request({...config, method: decodedGet, url}) instead of get().
++        if (/^async\([\w$]+,[\w$]+\)=>\(await [\w$]+\[[\w$]+\(\d+\)\]\(\{\.\.\.[\w$]+,"method":[\w$]+\(\d+\),"url":[\w$]+\}\)\)\[[\w$]+\(\d+\)\]$/.test(source)) return true;
++        // New builds lift method/get/data into character-code constants outside this function.
++        return /^async\(([\w$]+),([\w$]+)\)=>\(await [\w$]+\[[\w$]+\(\d+\)\]\(\{\.\.\.\2,\[[\w$]+\]:[\w$]+,"url":\1\}\)\)\[[\w$]+\]$/.test(source);
++    };
++    const namespaces = new Map();
++    const memberCache = new Map();
++    const texts = new Map();
++    const hiddenCache = new Map();
++
++    const chunkText = async (url) => {
++        if (!texts.has(url)) {
++            try {
++                texts.set(url, await (await fetch(url)).text());
++            } catch (e) {
++                texts.set(url, "");
++            }
++        }
++        return texts.get(url);
++    };
++
++    // Index just past the body that starts at or after `start`: a method's braced body, or an
++    // arrow's body, which ends at the enclosing comma or closer when it is an expression.
++    // Brackets and strings are tracked so a body is cut where it really ends.
++    const scanBody = (text, start) => {
++        let i = start;
++        while (i < text.length && /\s/.test(text[i])) i++;
++        const expr = text[i] !== "{";
++        const stack = [];
++        let mode = null;
++        if (!expr) {
++            stack.push("{");
++            i++;
++        }
++        for (; i < text.length && i - start <= MAX_SOURCE; i++) {
++            const c = text[i];
++            const next = text[i + 1] || "";
++            if (mode === "line") {
++                if (c === "\n") mode = null;
++                continue;
++            }
++            if (mode === "block") {
++                if (c === "*" && next === "/") {
++                    i++;
++                    mode = null;
++                }
++                continue;
++            }
++            if (mode) {
++                if (c === "\\") {
++                    i++;
++                    continue;
++                }
++                if (mode === "`" && c === "$" && next === "{") {
++                    stack.push("${");
++                    mode = null;
++                    i++;
++                    continue;
++                }
++                if (c === mode) mode = null;
++                continue;
++            }
++            if (c === "/" && next === "/") {
++                mode = "line";
++                i++;
++                continue;
++            }
++            if (c === "/" && next === "*") {
++                mode = "block";
++                i++;
++                continue;
++            }
++            if (c === "'" || c === '"' || c === "`") {
++                mode = c;
++                continue;
++            }
++            if (c === "(" || c === "[" || c === "{") {
++                stack.push(c);
++                continue;
++            }
++            if (c === ")" || c === "]" || c === "}") {
++                if (stack.length === 0) return expr ? i : i + 1;
++                if (stack.pop() === "${") {
++                    mode = "`";
++                    continue;
++                }
++                if (!expr && stack.length === 0) return i + 1;
++                continue;
++            }
++            if (expr && c === "," && stack.length === 0) return i;
++        }
++        return Math.min(i, text.length);
++    };
++
++    // The function definitions in a chunk's text, as { key, source }: object properties
++    // holding arrows, and method shorthand, in the forms the site's bundler emits.
++    const extractDefinitions = (text) => {
++        const defs = [];
++        const seen = new Set();
++        const add = (key, sourceStart, bodyStart) => {
++            if (!key || KEYWORDS.has(key)) return;
++            const source = text.slice(sourceStart, scanBody(text, bodyStart)).trim();
++            if (source.length < 8 || seen.has(key + "@" + sourceStart)) return;
++            seen.add(key + "@" + sourceStart);
++            defs.push({ key, source });
++        };
++        for (const match of text.matchAll(/["']?([A-Za-z_$][\w$]*)["']?\s*:\s*(async\s*(?:\([^)]*\)|[\w$]+)\s*=>|\([^)]*\)\s*=>|[\w$]+\s*=>)/g)) {
++            add(match[1], match.index + match[0].length - match[2].length, match.index + match[0].length);
++        }
++        for (const match of text.matchAll(/\basync(?:\s+|(?=["']))["']?([A-Za-z_$][\w$]*)["']?\s*\([^)]*\)\s*\{/g)) {
++            add(match[1], match.index, match.index + match[0].length - 1);
++        }
++        for (const match of text.matchAll(/(?:^|[,{;])\s*["']?([A-Za-z_$][\w$]*)["']?\s*\([^)]*\)\s*\{/g)) {
++            add(match[1], match.index + match[0].indexOf(match[1]), match.index + match[0].length - 1);
++        }
++        return defs;
++    };
++
++    // Members hidden behind the key-hiding proxies: probe each exported object for the keys
++    // recovered from the text. A hit wraps the live function so it reports the recovered
++    // source; the wrapper still calls through to the site's own function.
++    const probeHidden = async (url, exported, members) => {
++        const text = await chunkText(url);
++        if (!text) return;
++        const defs = extractDefinitions(text);
++        if (!defs.length) return;
++        const objects = Object.values(exported).filter(
++            (value) => value && (typeof value === "object" || typeof value === "function"),
++        );
++        for (const owner of objects) {
++            for (const { key, source } of defs) {
++                // No already-probed shortcut: unrelated objects reuse the same
++                // (mangled) keys, so one key can carry several definitions; each
++                // is a separate candidate and the selectors pick by source shape
++                let live;
++                try {
++                    live = owner[key];
++                } catch (e) {
++                    continue;
++                }
++                if (typeof live !== "function") continue;
++                const wrapped = function (...args) {
++                    return live.apply(this && this !== wrapped ? this : owner, args);
++                };
++                wrapped.toString = () => source;
++                members.push({ owner, key, value: wrapped });
++            }
++        }
++    };
++
++    const enumerate = (exported) => {
++        const members = [];
++        for (const [exportKey, exportedValue] of Object.entries(exported)) {
++            if (typeof exportedValue === "function") {
++                members.push({ owner: exported, key: exportKey, value: exportedValue });
++            }
++            if (exportedValue && typeof exportedValue === "object") {
++                for (const [key, member] of Object.entries(exportedValue)) {
++                    members.push({ owner: exportedValue, key, value: member });
++                    if (member && typeof member === "object") {
++                        for (const [nestedKey, nested] of Object.entries(member)) {
++                            members.push({ owner: member, key: nestedKey, value: nested });
++                        }
++                    }
++                }
++            }
++        }
++        return members;
++    };
++
++    const find = async () => {
++        const scripts = performance.getEntriesByType("resource")
++            .map((entry) => entry.name)
++            .filter((url) => /\/assets\/.*\.js$/.test(url));
++        const entry = scripts.find((url) => /\/main-[^/]+\.js$/.test(url));
++        if (!entry) return null;
++        // The site serves its chunks from more than one mirror (its build directory
++        // and a /t3/ mirror), and which mirror serves a chunk varies per load, so
++        // every loaded script is a candidate; shape checks do the filtering
++        const urls = [...new Set(scripts)];
++        const members = [];
++        for (const url of urls) {
++            if (!namespaces.has(url)) {
++                let exported = {};
++                try {
++                    exported = await import(url);
++                } catch (e) {
++                    // Not an importable module; it contributes no members
++                }
++                namespaces.set(url, exported);
++                memberCache.set(url, enumerate(exported));
++            }
++            members.push(...memberCache.get(url));
++        }
++        for (const client of clients) members.push(...enumerate({ client }));
++        // The activity callback and API client can be exported by different chunks.
++        const found = select(members, isGet);
++        if (found) return found;
++        // Nothing the selector needs is enumerable; retry with the members hidden
++        // behind the site's proxies included
++        for (const url of urls) {
++            if (!hiddenCache.has(url)) {
++                const hidden = [];
++                await probeHidden(url, namespaces.get(url), hidden);
++                hiddenCache.set(url, hidden);
++            }
++            members.push(...hiddenCache.get(url));
++            const found = select(members, isGet);
++            if (found) return found;
++        }
++        return null;
++    };
++    return async () => {
++        try {
++            // The site's chunks keep loading after the page's load event.
++            const deadline = Date.now() + FIND_TIMEOUT_MS;
++            for (;;) {
++                const api = await find();
++                if (api || Date.now() >= deadline) return api;
++                await new Promise((resolve) => setTimeout(resolve, 250));
++            }
++        } finally {
++            if (window.Proxy === trackingProxy) window.Proxy = originalProxy;
++        }
++    };
++}
+diff --git a/src/en/comickreader/assets/skip_preview.js b/src/en/comickreader/assets/skip_preview.js
+new file mode 100644
+index 00000000..f5252c3b
+--- /dev/null
++++ b/src/en/comickreader/assets/skip_preview.js
+@@ -0,0 +1,27 @@
++// The hidden title page also asks for a 20-row preview. Stop it before it can
++// reserve a chapter-list slot, including on hosts without native interception.
++(() => {
++    const mangaId = /^\/title\/([a-z0-9]+)(?:-[^/]+)?\/?$/i.exec(location.pathname)?.[1];
++    if (!mangaId || typeof XMLHttpRequest === "undefined") return;
++    const preview = new WeakSet();
++    const { open, send } = XMLHttpRequest.prototype;
++    XMLHttpRequest.prototype.open = function (method, url) {
++        preview.delete(this);
++        if (String(method).toUpperCase() === "GET") {
++            try {
++                const target = new URL(url, location.href);
++                if (target.origin === location.origin &&
++                    target.pathname === `/api/v1/manga/${mangaId}/chapters` &&
++                    target.searchParams.get("page") === "1" &&
++                    target.searchParams.get("limit") === "20") {
++                    preview.add(this);
++                }
++            } catch (_) {}
++        }
++        return open.apply(this, arguments);
++    };
++    XMLHttpRequest.prototype.send = function () {
++        if (preview.has(this)) return this.abort();
++        return send.apply(this, arguments);
++    };
++})();
+diff --git a/src/en/comickreader/build.gradle.kts b/src/en/comickreader/build.gradle.kts
+new file mode 100644
+index 00000000..56008f17
+--- /dev/null
++++ b/src/en/comickreader/build.gradle.kts
+@@ -0,0 +1,28 @@
++import io.github.keiyoushi.gradle.api.ContentWarning
++
++plugins {
++    alias(kei.plugins.extension)
++}
++
++keiyoushi {
++    name = "ComicK"
++    versionCode = 1
++    contentWarning = ContentWarning.MIXED
++    libVersion = "1.6"
++
++    source {
++        id = 3988227398973477160L
++        lang = "en"
++        baseUrl {
++            mirrors(
++                "https://comix.li",
++                "https://comix.ws",
++            )
++        }
++    }
++
++    deeplink {
++        host("comick.dev")
++        path("/comic/..*")
++    }
++}
+diff --git a/src/en/comickreader/res/mipmap-hdpi/ic_launcher.png b/src/en/comickreader/res/mipmap-hdpi/ic_launcher.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfd9a4efcade99055170c46044ef195100850b8a
+GIT binary patch
+literal 3531
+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
+FV1n70H>v;t
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/en/comickreader/res/mipmap-mdpi/ic_launcher.png b/src/en/comickreader/res/mipmap-mdpi/ic_launcher.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f653074a39c6c2a5d6cab136d8f72b5599a5f0a
+GIT binary patch
+literal 2334
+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
+Ef_}_S_y7O^
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/en/comickreader/res/mipmap-xhdpi/ic_launcher.png b/src/en/comickreader/res/mipmap-xhdpi/ic_launcher.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4c1e7e359a549637b4c33f4b2378f9277c01a1c
+GIT binary patch
+literal 4605
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/en/comickreader/res/mipmap-xxhdpi/ic_launcher.png b/src/en/comickreader/res/mipmap-xxhdpi/ic_launcher.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..73c6f20862df5bc1b5af1a58f8d00d2198ae80b3
+GIT binary patch
+literal 7032
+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
+PGQiBl%J{J%De8X!fgfsW
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/en/comickreader/res/mipmap-xxxhdpi/ic_launcher.png b/src/en/comickreader/res/mipmap-xxxhdpi/ic_launcher.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e177009e280e5f9889096e7f69135d1153a950b4
+GIT binary patch
+literal 9677
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
+new file mode 100644
+index 00000000..32cd7de4
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
+@@ -0,0 +1,632 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import android.content.SharedPreferences
++import android.webkit.WebResourceResponse
++import androidx.preference.ListPreference
++import androidx.preference.PreferenceScreen
++import androidx.preference.SwitchPreferenceCompat
++import eu.kanade.tachiyomi.network.GET
++import eu.kanade.tachiyomi.network.await
++import eu.kanade.tachiyomi.source.ConfigurableSource
++import eu.kanade.tachiyomi.source.model.FilterList
++import eu.kanade.tachiyomi.source.model.MangasPage
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import eu.kanade.tachiyomi.source.model.SManga
++import eu.kanade.tachiyomi.source.model.SMangaUpdate
++import keiyoushi.annotation.Source
++import keiyoushi.network.get
++import keiyoushi.network.rateLimit
++import keiyoushi.source.KeiSource
++import keiyoushi.utils.NativeWebViewApi
++import keiyoushi.utils.asJsoup
++import keiyoushi.utils.getPreferencesLazy
++import keiyoushi.utils.parseAs
++import keiyoushi.utils.runWebView
++import kotlinx.serialization.json.JsonObject
++import okhttp3.CacheControl
++import okhttp3.Headers
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import okhttp3.Interceptor
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.Response
++import okio.Buffer
++import org.json.JSONObject
++import java.io.IOException
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicLong
++import kotlin.coroutines.cancellation.CancellationException
++import kotlin.random.Random
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
++
++@Source
++abstract class ComicK :
++    KeiSource(),
++    ConfigurableSource {
++
++    private val preferences: SharedPreferences by getPreferencesLazy()
++
++    private val koma = KomaScans { url ->
++        client.get(url, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
++            when {
++                response.code == 404 -> null
++                !response.isSuccessful -> throw IOException("KOMA returned HTTP " + response.code)
++                else -> response.asJsoup()
++            }
++        }
++    }
++
++    private fun catalog() = ComicKCatalog(
++        maxRating = preferences.contentRating(),
++        request = { url ->
++            val catalogHeaders = headers.newBuilder()
++                .set("Origin", "https://comick.dev")
++                .set("Referer", "https://comick.dev/")
++                .set("Accept", "application/json")
++                .build()
++            client.get(url, catalogHeaders, cacheControl = CacheControl.FORCE_NETWORK).parseAs<List<ComicKTitle>>()
++        },
++        searchReader = { title ->
++            val url = baseUrl.toHttpUrl().newBuilder()
++                .addPathSegment("browse")
++                .addQueryParameter("q", title)
++                .addQueryParameter("sort", "relevance:desc")
++                .addQueryParameter("page", "1")
++                .build()
++            browseResults(url).result.items
++        },
++        readChapters = ::readComix,
++        readKoma = koma::chapters,
++        verifyLatest = ::hasFirstImage,
++    )
++
++    private suspend fun hasFirstImage(chapter: SChapter): Boolean {
++        return try {
++            val image = koma.pages(chapter).firstOrNull()?.imageUrl ?: return false
++            val request = Request.Builder().url(image).head().cacheControl(CacheControl.FORCE_NETWORK).build()
++            client.newCall(request).await().use { it.code != 404 && it.code != 410 }
++        } catch (cancelled: CancellationException) {
++            throw cancelled
++        } catch (_: IOException) {
++            // A transient failure does not prove an image is missing.
++            true
++        }
++    }
++
++    override fun OkHttpClient.Builder.configureClient() = addInterceptor(Descrambler.interceptor)
++        .addInterceptor(::altHostFallback)
++        .addInterceptor { chain ->
++            val request = chain.request()
++            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
++                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures" ||
++                request.url.host == "komascans.com" || request.url.host.endsWith(".komascans.com")
++            ) {
++                return@addInterceptor chain.proceed(request)
++            }
++
++            var response = proceedWithRetry(chain, request)
++            if (response.isSuccessful) return@addInterceptor response
++
++            val url = request.url.toString()
++            val fallbacks = listOf("/hi/", "/fcf/", "/i5/", "/si/", "/i/", "/sii/", "/ii/")
++                .map { url.replaceFirst(SCRAMBLE_PATH_FALLBACK_REGEX, it) }
++                .filter { it != url }
++
++            if (fallbacks.isEmpty()) return@addInterceptor response
++
++            for (fallbackUrl in fallbacks) {
++                response.close()
++                response = proceedWithRetry(chain, request.newBuilder().url(fallbackUrl).build())
++                if (response.isSuccessful) break
++            }
++            response
++        }
++        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
++        .rateLimit(2) { it.host == "komascans.com" }
++        .rateLimit(5)
++
++    private val baseUrlHost get() = baseUrl.toHttpUrl().host
++
++    // Comix blocks chapter-list paging that is too fast or evenly spaced
++    private class RequestPacer(private val minGapMs: Long, private val maxGapMs: Long) {
++        private var nextNanos = 0L
++
++        fun waitForSlot() {
++            val waitNanos = synchronized(this) {
++                val now = System.nanoTime()
++                val start = maxOf(now, nextNanos)
++                nextNanos = start + Random.nextLong(minGapMs, maxGapMs) * 1_000_000
++                start - now
++            }
++            if (waitNanos > 0) Thread.sleep(waitNanos / 1_000_000)
++        }
++    }
++
++    // Retry failed images on alt hosts, like the site's reader
++    private fun altHostFallback(chain: Interceptor.Chain): Response {
++        val request = chain.request()
++        val altHosts = request.url.altHosts()
++        if (altHosts.isEmpty()) return chain.proceed(request)
++
++        val urls = listOf(request.url) + altHosts.mapIndexed { i, host ->
++            request.url.newBuilder()
++                .host(host)
++                .setQueryParameter("r", (i + 1).toString())
++                .build()
++        }
++        var failed: Response? = null
++        var error: IOException? = null
++        for (url in urls) {
++            if (failed != null) {
++                failed.close()
++                failed = null
++                runCatching { Thread.sleep(2000) }
++            }
++            try {
++                val response = chain.proceed(request.newBuilder().url(url).build())
++                if (response.isSuccessful) return response
++                failed = response
++            } catch (e: IOException) {
++                if (chain.call().isCanceled()) throw e
++                error = e
++            }
++        }
++        return failed ?: throw error!!
++    }
++
++    private fun HttpUrl.altHosts(): List<String> = fragment
++        ?.takeIf { it.startsWith(ALT_HOSTS_FRAGMENT) }
++        ?.removePrefix(ALT_HOSTS_FRAGMENT)
++        ?.split(',')
++        .orEmpty()
++
++    private fun proceedWithRetry(chain: Interceptor.Chain, request: Request): Response {
++        var response = chain.proceed(request)
++        if (response.isSuccessful) return response
++
++        for (attempt in 1..10) {
++            if (response.code !in SERVER_ERROR_CODES && response.code != 404) break
++
++            response.close()
++            runCatching { Thread.sleep(1500) }
++
++            val urlBuilder = request.url.newBuilder()
++                .setQueryParameter("r", attempt.toString())
++
++            val retryUrl = urlBuilder.build()
++            response = chain.proceed(request.newBuilder().url(retryUrl).build())
++            if (response.isSuccessful) break
++        }
++
++        return response
++    }
++
++    override fun Headers.Builder.configureHeaders() = add("Accept", "*/*")
++
++    override suspend fun getPopularManga(page: Int) = catalog().browse(page)
++
++    override suspend fun getLatestUpdates(page: Int) = catalog().browse(page, latest = true)
++
++    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
++        val keyword = query.trim()
++        keyword.toHttpUrlOrNull()?.let { url ->
++            if (url.host == "comick.dev") return MangasPage(listOfNotNull(catalog().byUrl(url)), false)
++        }
++        return catalog().browse(page, keyword)
++    }
++
++    override suspend fun getMangaByUrl(url: HttpUrl) = catalog().byUrl(url)
++
++    override fun getMangaUrl(manga: SManga) = ComicKCatalog.webUrl(manga)
++
++    override suspend fun fetchMangaUpdate(
++        manga: SManga,
++        chapters: List<SChapter>,
++        fetchDetails: Boolean,
++        fetchChapters: Boolean,
++    ): SMangaUpdate = catalog().update(manga, chapters, fetchDetails, fetchChapters)
++
++    private suspend fun readComix(reader: SManga, saved: List<SChapter>): List<SChapter> {
++        val ids = if (preferences.getBoolean(PREF_INCREMENTAL, true)) saved.knownReleaseIds() else emptyList()
++        val result = getWebViewChapterList(reader, ids)
++        return result.releases(reader.url.removePrefix("/"), saved, ids.isNotEmpty())
++    }
++
++    private suspend fun browseResults(url: HttpUrl): SearchResponse {
++        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
++        return runInWebView(
++            url = url.toString(),
++            operation = "browse results",
++            buildScript = { passPayloadName ->
++                """
++                    (function () {
++                        const payloadKey = '__comixBrowsePayload';
++                        const expectedKeyword = $expectedKeyword;
++                        const capture = (parsed, allowEmpty = false) => {
++                            try {
++                                if (parsed && Array.isArray(parsed.items)) {
++                                    parsed = { result: parsed };
++                                }
++                                if (
++                                    parsed &&
++                                    parsed.result &&
++                                    Array.isArray(parsed.result.items) &&
++                                    (allowEmpty || parsed.result.items.length > 0)
++                                ) {
++                                    window[payloadKey] = JSON.stringify(parsed);
++                                    window.$passPayloadName(window[payloadKey]);
++                                    return true;
++                                }
++                            } catch (e) {}
++                            return false;
++                        };
++
++                        if (window[payloadKey]) return window[payloadKey];
++
++                        try {
++                            const raw = document.querySelector('script#initial-data')?.textContent;
++                            const queries = raw && JSON.parse(raw).queries;
++                            if (queries) Object.values(queries).some(capture);
++                        } catch (e) {}
++
++                        if (window[payloadKey]) return window[payloadKey];
++                        if (window.__comixBrowseCaptureInstalled) return null;
++                        window.__comixBrowseCaptureInstalled = true;
++
++                        const captureText = text => {
++                            try {
++                                if (text) capture(JSON.parse(text), true);
++                            } catch (e) {}
++                        };
++
++                        const shouldCaptureUrl = rawUrl => {
++                            try {
++                                const url = new URL(rawUrl || '', window.location.origin);
++                                if (url.origin !== window.location.origin || url.pathname !== '/api/v1/manga') return false;
++                                if (!expectedKeyword) return true;
++                                // The browse page uses q, but its manga API still sends keyword.
++                                return url.searchParams.get('keyword') === expectedKeyword;
++                            } catch (e) {
++                                return false;
++                            }
++                        };
++
++                        const originalFetch = window.fetch;
++                        if (typeof originalFetch === 'function') {
++                            window.fetch = function () {
++                                return originalFetch.apply(this, arguments).then(response => {
++                                    try {
++                                        const url = response && response.url || '';
++                                        if (response.ok && shouldCaptureUrl(url)) {
++                                            response.clone().text().then(captureText).catch(() => {});
++                                        }
++                                    } catch (e) {}
++                                    return response;
++                                });
++                            };
++                        }
++
++                        const originalOpen = XMLHttpRequest.prototype.open;
++                        const originalSend = XMLHttpRequest.prototype.send;
++                        XMLHttpRequest.prototype.open = function (method, url) {
++                            this.__comixBrowseUrl = String(url || '');
++                            return originalOpen.apply(this, arguments);
++                        };
++                        XMLHttpRequest.prototype.send = function () {
++                            this.addEventListener('load', function () {
++                                try {
++                                    if (this.status < 200 || this.status >= 300 || !shouldCaptureUrl(this.__comixBrowseUrl)) return;
++                                    if (this.responseType === 'json') {
++                                        capture(this.response, true);
++                                    } else if (this.responseType === 'arraybuffer') {
++                                        // The site now reads browse JSON as bytes.
++                                        const type = this.getResponseHeader('content-type')?.toLowerCase();
++                                        if (type?.startsWith('application/json')) {
++                                            captureText(new TextDecoder().decode(this.response));
++                                        }
++                                    } else if (!this.responseType || this.responseType === 'text') {
++                                        captureText(this.responseText);
++                                    }
++                                } catch (e) {}
++                            });
++                            return originalSend.apply(this, arguments);
++                        };
++
++                        const originalParse = JSON.parse;
++                        const proxiedParse = new Proxy(originalParse, {
++                            apply(target, thisArg, args) {
++                                const parsed = Reflect.apply(target, thisArg, args);
++                                if (!expectedKeyword) capture(parsed);
++                                return parsed;
++                            }
++                        });
++                        JSON.parse = proxiedParse;
++                        return window[payloadKey] || null;
++                    })();
++                """.trimIndent()
++            },
++        ).parseAs<SearchResponse>()
++    }
++
++    override fun getChapterUrl(chapter: SChapter) = if (chapter.url.startsWith("koma/")) {
++        koma.webUrl(chapter)
++    } else {
++        "$baseUrl/${chapter.url}"
++    }
++
++    private suspend fun getWebViewChapterList(
++        manga: SManga,
++        knownIds: List<Int>,
++    ): ChapterList {
++        val mangaId = manga.url.removePrefix("/").substringBefore('-')
++        val resume = readChapterListResume(mangaId)
++        val payload = runInWebView(
++            url = "$baseUrl/title/$mangaId",
++            operation = "chapter list",
++            isDataRequest = { it.isChapterListRequest() },
++            onProgress = { saveChapterListResume(mangaId, it) },
++        ) { passPayloadName, _, progressName ->
++            "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
++                "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
++                "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
++        }
++        return payload.parseAs<ChapterList>()
++    }
++
++    private fun readChapterListResume(mangaId: String): JsonObject? = try {
++        synchronized(preferences) {
++            val state = preferences.getString(CHAPTER_LIST_RESUME_PREFIX + mangaId, null)
++                ?.takeIf { it.toByteArray().size <= MAX_CHAPTER_LIST_RESUME_BYTES }
++                ?: return@synchronized null
++            val resume = state.parseAs<JsonObject>()
++            saveChapterListResume(mangaId, state)
++            resume
++        }
++    } catch (_: Exception) {
++        null
++    }
++
++    private fun saveChapterListResume(mangaId: String, state: String) {
++        if (state.isEmpty() || state.toByteArray().size > MAX_CHAPTER_LIST_RESUME_BYTES) return
++        try {
++            synchronized(preferences) {
++                val previous = preferences.getString(CHAPTER_LIST_RESUME_ORDER, "").orEmpty().split(',')
++                val order = (listOf(mangaId) + previous).filter(String::isNotEmpty).distinct()
++                preferences.edit().apply {
++                    order.drop(MAX_CHAPTER_LIST_RESUMES).forEach { remove(CHAPTER_LIST_RESUME_PREFIX + it) }
++                    putString(CHAPTER_LIST_RESUME_PREFIX + mangaId, state)
++                    putString(CHAPTER_LIST_RESUME_ORDER, order.take(MAX_CHAPTER_LIST_RESUMES).joinToString(","))
++                }.apply()
++            }
++        } catch (_: Exception) {
++            // Resume caching is optional; storage failures must not fail the chapter fetch.
++        }
++    }
++
++    // Comix image domains block any image requests with Referer/Origin
++    override fun imageRequest(page: Page): Request {
++        val imageUrl = page.imageUrl ?: return super.imageRequest(page)
++        val requestHeaders = headersBuilder()
++            .removeAll("Origin")
++            .removeAll("Referer")
++            .build()
++        return GET(imageUrl, requestHeaders)
++    }
++
++    override suspend fun getPageList(chapter: SChapter): List<Page> {
++        if (chapter.url.startsWith("koma/")) {
++            return koma.pages(chapter).ifEmpty { throw IOException("KOMA Scans has no pages for this release yet.") }
++        }
++        val chapterId = chapter.releaseId() ?: throw Exception("Could not find the chapter id")
++        val chapterUrl = getChapterUrl(chapter)
++        suspend fun load(url: String): ChapterPages? = runInWebView(
++            url = url,
++            operation = "chapter pages",
++            isDataRequest = { it.isChapterPagesRequest() },
++        ) { passPayloadName, rejectName, progressName ->
++            "(${asset("chapter_pages.js")})(${asset("site_api.js")}, $chapterId, window.$passPayloadName, window.$rejectName, () => window.$progressName.post('0'));"
++        }.parseAs()
++
++        // A reader navigation fetches these pages itself. The parent title has the same client.
++        val pages = readerTitleUrl(chapterUrl, chapterId)?.let { load(it) }
++            ?: load(chapterUrl)
++            ?: throw Exception("Could not load the site's chapter request client")
++        return buildPages(pages)
++    }
++
++    private fun readerTitleUrl(chapterUrl: String, chapterId: Int): String? {
++        val url = chapterUrl.toHttpUrlOrNull() ?: return null
++        val path = url.pathSegments
++        if (path.size != 3 || path[0] != "title" || path[1].isBlank() || !path[2].startsWith("$chapterId-chapter-")) {
++            return null
++        }
++        return url.newBuilder().removePathSegment(2).query(null).fragment(null).build().toString()
++    }
++
++    private fun buildPages(pages: ChapterPages): List<Page> {
++        val base = pages.baseUrl.trimEnd('/')
++        return pages.items.mapIndexed { index, img ->
++            val full = (if (img.url.startsWith("http")) img.url else "$base/${img.url.trimStart('/')}").toHttpUrl()
++            // V3 pages need the query flag so the server returns grid-scramble headers
++            val isV3 = img.s == 1 || "v3" in full.queryParameterNames
++            val url = full.newBuilder().apply {
++                if (isV3 && "v3" !in full.queryParameterNames) {
++                    addQueryParameter("v3", null)
++                }
++                val altHosts = pages.altHosts(full.host, index)
++                if (altHosts.isNotEmpty()) fragment(ALT_HOSTS_FRAGMENT + altHosts.joinToString(","))
++            }.build().toString()
++            Page(index, imageUrl = url)
++        }
++    }
++
++    @OptIn(NativeWebViewApi::class)
++    private suspend fun runInWebView(
++        url: String,
++        operation: String,
++        isDataRequest: ((HttpUrl) -> Boolean)? = null,
++        buildScript: ((passPayloadName: String) -> String)? = null,
++        onProgress: (String) -> Unit = {},
++        pageScript: (passPayloadName: String, rejectName: String, progressName: String) -> String = { _, _, _ -> "" },
++    ): String {
++        val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
++        val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
++        // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
++        val requestedPage = AtomicInteger(-1)
++        val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
++        return runWebView(timeout = Duration.INFINITE) {
++            userAgent = headers["User-Agent"].orEmpty()
++            blockImages = true
++
++            val emptyResponse = WebResourceResponse("text/plain", "utf-8", Buffer().inputStream())
++            interceptRequest { request ->
++                val requestUrl = request.url?.toString()?.toHttpUrlOrNull()
++                    ?: return@interceptRequest emptyResponse
++                if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
++                if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isHtmlRequest(request.requestHeaders)) {
++                    reject(Exception("Open $baseUrl in WebView to complete verification, then refresh."))
++                    return@interceptRequest emptyResponse
++                }
++                val isData = isDataRequest?.invoke(requestUrl) == true
++                if (isData) requestedPage.compareAndSet(-1, 0)
++                if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
++                if (isData) {
++                    timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
++                }
++                val allowed = requestUrl.host == baseUrlHost ||
++                    requestUrl.host.endsWith(".$baseUrlHost") ||
++                    requestUrl.host == "comix.li" ||
++                    requestUrl.host.endsWith(".comix.li") ||
++                    requestUrl.host == "comix.to" ||
++                    requestUrl.host.endsWith(".comix.to") ||
++                    requestUrl.host == "comix.ws" ||
++                    requestUrl.host.endsWith(".comix.ws") ||
++                    requestUrl.host == "challenges.cloudflare.com"
++                if (allowed) null else emptyResponse
++            }
++
++            jsBridge(bridgeName) { resolve(it) }
++            jsBridge(errorBridgeName) { reject(Exception(it)) }
++            // Some hosts do not intercept WebView traffic; paging progress keeps long walks alive too.
++            jsBridge(progressName) {
++                timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
++                if (it.startsWith("{")) {
++                    onProgress(it)
++                } else {
++                    it.toIntOrNull()?.let(requestedPage::set)
++                }
++            }
++            val siteOrigin = url.toHttpUrl().run { "$scheme://$host" }
++            // Refuse the site's first-tap ad window
++            withNativeWebView { it.settings.setSupportMultipleWindows(true) }
++
++            val captureScript = buildScript?.invoke(passPayloadName)
++            if (captureScript != null) {
++                onPageStarted { evaluateJs(captureScript) }
++                onPageFinished { evaluateJs(captureScript) }
++            }
++            poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
++                if (System.nanoTime() >= timeoutDeadline.get()) {
++                    reject(Exception(timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())))
++                } else if (captureScript != null) {
++                    evaluateJs(captureScript)
++                }
++            }
++
++            // The site's current build flags foreign inline head scripts, so inject with no element left behind
++            val startFlagName = "window.${randomName()}"
++            val previewScript = if (isDataRequest != null) asset("skip_preview.js") else ""
++            val bootstrapScript = """
++                (() => {
++                if (window.top !== window || $startFlagName) return;
++                $startFlagName = true;
++                // Mark the site's ad overlay as already shown so it never covers the page
++                try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
++                window.$passPayloadName = payload => window.$bridgeName.post(payload);
++                window.$rejectName = message => window.$errorBridgeName.post(message);
++                $previewScript
++                ${captureScript.orEmpty()}
++                ${pageScript(passPayloadName, rejectName, progressName)}
++                })();
++            """.trimIndent()
++            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
++            loadUrl(url)
++        }
++    }
++
++    private fun timeoutMessage(operation: String, host: String, page: Int): String = when {
++        page > 0 -> "Timed out loading $operation page $page on $host. Refresh to retry."
++        page == 0 -> "Timed out waiting for $operation on $host. Refresh to retry."
++        else -> "Timed out opening $operation on $host. Check the site in WebView."
++    }
++
++    private fun randomName() = (1..(10..20).random())
++        .map { (('a'..'z') + ('A'..'Z')).random() }
++        .joinToString("")
++
++    private fun asset(name: String) = javaClass.getResource("/assets/$name")!!.readText()
++
++    private fun isHtmlRequest(headers: Map<String, String>?): Boolean = headers.orEmpty().any { (name, value) ->
++        name.equals("Accept", ignoreCase = true) && value.contains("text/html", ignoreCase = true)
++    }
++
++    private fun HttpUrl.isChapterPagesRequest(): Boolean = pathSegments.size == 4 &&
++        pathSegments[0] == "api" &&
++        pathSegments[1] == "v1" &&
++        pathSegments[2] == "chapters"
++
++    private fun HttpUrl.isChapterListRequest(): Boolean = pathSegments.size == 5 &&
++        pathSegments[0] == "api" &&
++        pathSegments[1] == "v1" &&
++        pathSegments[2] == "manga" &&
++        pathSegments[4] == "chapters"
++
++    override fun setupPreferenceScreen(screen: PreferenceScreen) {
++        SwitchPreferenceCompat(screen.context).apply {
++            key = PREF_INCREMENTAL
++            title = "Faster COMIX refreshes"
++            summary = "Keep previously loaded releases when the upload count agrees. Turn off to reload the full archive."
++            setDefaultValue(true)
++        }.let(screen::addPreference)
++
++        ListPreference(screen.context).apply {
++            key = PREF_CONTENT_RATING
++            title = "Content rating"
++            summary = "Maximum content rating for ComicK results. Current setting is %s."
++            entries = arrayOf("Show all", "Safe only", "Up to Suggestive", "Up to Erotica", "Up to Pornographic")
++            entryValues = arrayOf("", "safe", "suggestive", "erotica", "pornographic")
++            setDefaultValue(DEFAULT_CONTENT_RATING)
++        }.let(screen::addPreference)
++    }
++
++    private fun SharedPreferences.contentRating() = getString(PREF_CONTENT_RATING, DEFAULT_CONTENT_RATING) ?: DEFAULT_CONTENT_RATING
++
++    companion object {
++        private const val PREF_CONTENT_RATING = "pref_content_rating"
++        private const val PREF_INCREMENTAL = "comick_incremental_releases"
++        private const val DEFAULT_CONTENT_RATING = "suggestive"
++        private const val WEBVIEW_TIMEOUT_SECONDS = 120L
++        private const val DATA_REQUEST_WAIT_SECONDS = 60L
++        private const val SCRIPT_RETRY_INTERVAL_MS = 100L
++        private const val MAX_CHAPTER_PAGES = 1000
++        private const val CHAPTER_LIST_RESUME_PREFIX = "chapterListResume_"
++        private const val CHAPTER_LIST_RESUME_ORDER = "chapterListResumeOrder"
++        private const val MAX_CHAPTER_LIST_RESUMES = 8
++        private const val MAX_CHAPTER_LIST_RESUME_BYTES = 1024 * 1024
++        private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
++        private val SCRAMBLE_PATH_FALLBACK_REGEX = Regex("/(?:i5|s?i+)/")
++        private val SERVER_ERROR_CODES = setOf(502, 503, 522, 523)
++        private const val ALT_HOSTS_FRAGMENT = "alt="
++
++        // Site requests in the WebView that the extension has no use for: error reports, comments, upload images
++        private val UNUSED_SITE_PATHS = listOf("/api/v1/client-errors", "/api/v1/threads/", "/assets/uploads/")
++
++        // Site's captcha page, shown when the API answers 403 captcha_required
++        private const val WAF_CHALLENGE_PATH = "/@waf/challenge"
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
+new file mode 100644
+index 00000000..0a4da367
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
+@@ -0,0 +1,284 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.MangasPage
++import eu.kanade.tachiyomi.source.model.SChapter
++import eu.kanade.tachiyomi.source.model.SManga
++import eu.kanade.tachiyomi.source.model.SMangaUpdate
++import kotlinx.coroutines.CoroutineStart
++import kotlinx.coroutines.async
++import kotlinx.coroutines.coroutineScope
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.decodeFromJsonElement
++import kotlinx.serialization.json.encodeToJsonElement
++import kotlinx.serialization.json.put
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import kotlin.coroutines.cancellation.CancellationException
++
++private const val SLUG = "comicKSlug"
++private const val MATCH_INFO = "comicKMatchInfo"
++private const val READER = "comicKComixId"
++private const val PAGE_SIZE = 25
++private val readerId = Regex("[a-z0-9]+")
++private val ratings = listOf("safe", "suggestive", "erotica", "pornographic")
++
++internal class ComicKCatalog(
++    maxRating: String,
++    private val request: suspend (HttpUrl) -> List<ComicKTitle>,
++    private val searchReader: suspend (String) -> List<Manga>,
++    private val readChapters: suspend (SManga, List<SChapter>) -> List<SChapter>,
++    private val readKoma: (suspend (ComicKTitle, List<SChapter>) -> List<SChapter>)? = null,
++    private val verifyLatest: suspend (SChapter) -> Boolean = { true },
++) {
++    private val allowed = when (maxRating) {
++        "", "pornographic" -> ratings
++        else -> ratings.take((ratings.indexOf(maxRating) + 1).coerceAtLeast(1))
++    }
++
++    private suspend fun search(query: String, page: Int = 1, latest: Boolean = false): List<ComicKTitle> {
++        val url = "https://api.comick.dev/v1.0/search".toHttpUrl().newBuilder().apply {
++            addQueryParameter("media_type", "manga")
++            addQueryParameter("limit", PAGE_SIZE.toString())
++            addQueryParameter("page", page.toString())
++            if (query.isNotEmpty()) {
++                addQueryParameter("q", query)
++            } else {
++                addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
++            }
++            allowed.forEach { addQueryParameter("content_rating", it) }
++        }.build()
++        return request(url)
++    }
++
++    suspend fun browse(page: Int, query: String = "", latest: Boolean = false): MangasPage {
++        if (query.isNotEmpty() && page > 1) return MangasPage(emptyList(), false)
++        val rows = search(query, page, latest)
++        val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
++        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && rows.size >= PAGE_SIZE)
++    }
++
++    suspend fun byUrl(url: HttpUrl): SManga? {
++        if (url.host != "comick.dev" || url.pathSegments.firstOrNull() != "comic") return null
++        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
++        return search(slug).singleOrNull { it.isManga && it.slug == slug && it.contentRating in allowed }?.toManga()
++    }
++
++    private suspend fun lookup(manga: SManga): ComicKTitle {
++        val hid = manga.url.removePrefix("/comic/")
++        val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content
++        for (term in listOfNotNull(manga.title, slug).distinct().filter(String::isNotBlank)) {
++            search(term).firstOrNull { it.isManga && it.hid == hid && it.contentRating in allowed }?.let { return it }
++        }
++        throw Exception("ComicK could not find this title. Check the content rating setting or refresh the series.")
++    }
++
++    private suspend fun match(title: ComicKTitle): String {
++        for (name in title.searchNames.take(2)) {
++            title.match(searchReader(name))?.let { return it }
++        }
++        throw Exception("No matching COMIX chapters found for " + title.displayTitle + ". Try Global Search.")
++    }
++
++    suspend fun update(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean): SMangaUpdate {
++        val savedId = (manga.memo[READER] as? JsonPrimitive)?.content?.takeIf { readerId.matches(it) }
++        // The app can replace the manga memo with a fresh search result. Existing chapters
++        // still identify the reader, so library updates need no second title search.
++        val chapterIds = chapters.mapNotNull {
++            it.url.takeIf { path -> path.startsWith("title/") }?.substringAfter("title/")
++                ?.substringBefore('/')?.substringBefore('-')?.takeIf(readerId::matches)
++        }.toSet()
++        if (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds)) {
++            throw Exception("Saved chapters belong to different COMIX titles. Check this series before refreshing.")
++        }
++        val existing = savedId ?: chapterIds.singleOrNull()
++        val cached = manga.memo[MATCH_INFO]?.let { data ->
++            runCatching { Json.decodeFromJsonElement<ComicKTitle>(data) }.getOrNull()
++                ?.takeIf { manga.url == "/comic/" + it.hid && it.contentRating in allowed }
++        }
++        val entry = when {
++            fetchDetails -> lookup(manga)
++            !fetchChapters -> null
++            cached != null -> cached
++            existing == null || readKoma != null -> lookup(manga)
++            else -> null
++        }
++        val updated = if (fetchDetails) checkNotNull(entry).toManga() else manga
++        var id = existing
++        val result = if (fetchChapters) {
++            val savedKoma = chapters.filter { it.url.startsWith("koma/") }
++            val savedComix = if (savedKoma.isEmpty()) chapters else chapters.filter { it.url.startsWith("title/") }
++            // A failed provider must not erase its saved translations. If neither can
++            // supply a list, report the failure instead of an empty successful update.
++            val (comix, other) = coroutineScope {
++                val secondary = async(start = CoroutineStart.UNDISPATCHED) {
++                    attempt { readKoma?.invoke(checkNotNull(entry), savedKoma).orEmpty() }
++                }
++                val primary = attempt {
++                    val matched = existing ?: match(checkNotNull(entry))
++                    val reader = SManga.create().apply { url = "/" + matched }
++                    readChapters(reader, savedComix).also { id = matched }
++                }
++                primary to secondary.await()
++            }
++            val koma = attempt {
++                val rows = other.getOrThrow()
++                val latest = rows.maxByOrNull { it.chapter_number }
++                val otherMax = (comix.getOrNull() ?: savedComix).maxOfOrNull { it.chapter_number } ?: -1f
++                // A new KOMA listing can precede the actual upload. Check only a
++                // previously unseen leading chapter and retry it on the next refresh.
++                if (latest != null && latest.chapter_number > otherMax &&
++                    savedKoma.none { it.url == latest.url } && !verifyLatest(latest)
++                ) {
++                    rows.filterNot { it.url == latest.url }
++                } else {
++                    rows
++                }
++            }
++            if (comix.getOrNull().isNullOrEmpty() && koma.getOrNull().isNullOrEmpty()) {
++                throw comix.exceptionOrNull() ?: koma.exceptionOrNull() ?: Exception("No English releases available yet.")
++            }
++            val primary = comix.getOrNull()?.ifEmpty { savedComix } ?: savedComix
++            val extra = koma.getOrNull()?.ifEmpty { savedKoma } ?: savedKoma
++            (primary + extra).distinctBy { it.url }.sortedByDescending { it.chapter_number }
++        } else {
++            chapters
++        }
++        val readerId = id
++        if (readerId != null || entry != null) {
++            updated.memo = buildJsonObject {
++                updated.memo.forEach { (key, value) -> put(key, value) }
++                if (readerId != null) put(READER, readerId)
++                if (entry != null && MATCH_INFO !in updated.memo) {
++                    entry.toManga().memo.forEach { (key, value) -> put(key, value) }
++                }
++            }
++        }
++        return SMangaUpdate(updated, result)
++    }
++
++    private suspend fun attempt(fetch: suspend () -> List<SChapter>): Result<List<SChapter>> = try {
++        Result.success(fetch())
++    } catch (cancelled: CancellationException) {
++        throw cancelled
++    } catch (error: Exception) {
++        Result.failure(error)
++    }
++
++    companion object {
++        fun webUrl(manga: SManga): String {
++            val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content ?: manga.url.substringAfterLast('/')
++            return "https://comick.dev/comic".toHttpUrl().newBuilder().addPathSegment(slug).build().toString()
++        }
++    }
++}
++
++@Serializable
++internal class ComicKTitle(
++    val hid: String,
++    val slug: String,
++    private val title: String,
++    @SerialName("media_type") private val mediaType: String? = null,
++    @SerialName("content_rating") val contentRating: String? = null,
++    @SerialName("last_chapter") private val lastChapter: JsonPrimitive? = null,
++    @SerialName("external_ids") val externalIds: Map<String, String?>? = null,
++    @SerialName("md_titles") private val titles: List<Alias>? = null,
++    @SerialName("md_covers") private val covers: List<Cover>? = null,
++    private val desc: String? = null,
++    private val country: String? = null,
++    val year: Int? = null,
++    private val status: Int? = null,
++) {
++    @Serializable
++    class Alias(val title: String, val lang: String? = null, @SerialName("is_default") val preferred: Boolean = false)
++
++    @Serializable
++    class Cover(val b2key: String? = null)
++
++    val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
++
++    val displayTitle: String
++        get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
++            ?: titles?.firstOrNull { it.lang == "en" }?.title ?: title
++
++    val searchNames: List<String>
++        get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
++            .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
++
++    val format: String?
++        get() = when (country) {
++            "kr" -> "manhwa"
++            "jp" -> "manga"
++            "cn", "tw" -> "manhua"
++            else -> null
++        }
++
++    fun toManga() = SManga.create().apply {
++        url = "/comic/" + hid
++        title = displayTitle
++        memo = buildJsonObject {
++            put(SLUG, slug)
++            // Retain only the identity fields for title matching during library updates.
++            val info = ComicKTitle(
++                hid, slug, this@ComicKTitle.title, mediaType, contentRating,
++                externalIds = externalIds, titles = titles?.filter { it.lang == "en" },
++                country = country, year = year,
++            )
++            put(MATCH_INFO, Json.encodeToJsonElement(info))
++        }
++        thumbnail_url = covers?.firstOrNull()?.b2key?.takeIf { it.isNotBlank() }?.let {
++            "https://meo.comick.pictures".toHttpUrl().newBuilder().addPathSegment(it).build().toString()
++        }
++        status = when (this@ComicKTitle.status) {
++            1 -> SManga.ONGOING
++            2 -> SManga.COMPLETED
++            3 -> SManga.ON_HIATUS
++            4 -> SManga.CANCELLED
++            else -> SManga.UNKNOWN
++        }
++        genre = format?.replaceFirstChar { it.uppercase() }
++        description = buildString {
++            lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
++                append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
++            }
++            append("English releases come from COMIX and KOMA Scans when available.")
++            desc?.takeIf(String::isNotBlank)?.let { append("\n\n").append(it) }
++        }
++    }
++
++    fun match(candidates: List<Manga>): String? {
++        val strong = mutableSetOf<String>()
++        val byName = mutableSetOf<String>()
++        val names = searchNames.map { it.normalizedTitle() }.filter(String::isNotEmpty).toSet()
++        for (candidate in candidates) {
++            if (!readerId.matches(candidate.hid) || candidate.hasChapters == false) continue
++            val shared = candidate.links.orEmpty().mapNotNull { (key, link) ->
++                val external = trackerKeys[key]?.let { externalIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                val path = link?.toHttpUrlOrNull()?.pathSegments ?: return@mapNotNull null
++                val actual = path.getOrNull(if (key == "mb") 0 else 1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                external == actual
++            }
++            if (shared.isNotEmpty()) {
++                if (shared.all { it }) strong.add(candidate.hid)
++                continue
++            }
++            if (year == null || year != candidate.year || format != candidate.type) continue
++            if ((listOf(candidate.title) + candidate.altTitles).any { it.normalizedTitle() in names }) {
++                byName.add(candidate.hid)
++            }
++        }
++        if (strong.size > 1 || (strong.isEmpty() && byName.size > 1)) {
++            throw Exception("Multiple COMIX series match " + displayTitle + ". Use Global Search to choose one.")
++        }
++        return strong.singleOrNull() ?: byName.singleOrNull()
++    }
++
++    companion object {
++        private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
++        private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Descrambler.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Descrambler.kt
+new file mode 100644
+index 00000000..649589eb
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/Descrambler.kt
+@@ -0,0 +1,223 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.Canvas
++import android.graphics.Rect
++import okhttp3.Interceptor
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.ResponseBody.Companion.asResponseBody
++import okhttp3.ResponseBody.Companion.toResponseBody
++import okio.Buffer
++
++object Descrambler {
++
++    private const val GRID_COLS = 5
++    private const val GRID_ROWS = 5
++    private const val NUM_TILES = GRID_COLS * GRID_ROWS
++
++    private const val ENC_MULTIPLIER = 1000005
++    private const val ENC_INCREMENT = 1234567891
++    private const val LCG_MULTIPLIER = 1664525
++    private const val LCG_INCREMENT = 1013904223
++
++    private val JPEG_MEDIA = "image/jpeg".toMediaType()
++
++    val interceptor = Interceptor { chain ->
++        val response = chain.proceed(chain.request())
++        if (!response.isSuccessful) return@Interceptor response
++
++        val rawScrambleSeed = response.header("x-scramble-seed")
++        val rawScrambleGrid = response.header("x-scramble-grid")
++        val rawScrambleAlgo = response.header("x-scramble-algo")
++        val rawScrambleHash = response.header("x-scramble-hash")
++        val rawEncSeed = response.header("x-enc-seed")
++        val rawEncAlgo = response.header("x-enc-algo")
++
++        val encSeed = rawEncSeed?.toLongOrNull()?.toInt()
++        val encLen = response.header("x-enc-len")?.toIntOrNull()
++        val scrambleSeed = rawScrambleSeed?.toLongOrNull()?.toInt()
++        val scrambleHash = decodeScrambleHash(rawScrambleHash)
++
++        val needsXor = encSeed != null && encSeed != 0 && encLen != null
++        val shouldDescrambleGrid = rawScrambleGrid == "5x5" &&
++            (rawScrambleAlgo == null || rawScrambleAlgo == "1" || rawScrambleAlgo == "2" || rawScrambleAlgo == "3") &&
++            scrambleSeed != null && scrambleSeed != 0
++
++        if (!needsXor && !shouldDescrambleGrid) return@Interceptor response
++
++        val body = response.body
++        val bodyMediaType = body.contentType()
++
++        val originalBytes = body.bytes()
++        val bytes = if (needsXor) {
++            decodeEncodedBytes(originalBytes, encSeed, encLen, rawEncAlgo)
++        } else {
++            originalBytes
++        }
++
++        if (shouldDescrambleGrid) {
++            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
++                ?: return@Interceptor response.newBuilder()
++                    .code(500)
++                    .message("Failed to decode image")
++                    .body("Failed to decode image".toResponseBody("text/plain".toMediaType()))
++                    .build()
++
++            val descrambled = descramble(bitmap, scrambleSeed xor scrambleHash, rawScrambleAlgo)
++            bitmap.recycle()
++
++            val output = Buffer()
++            descrambled.compress(Bitmap.CompressFormat.JPEG, 90, output.outputStream())
++            descrambled.recycle()
++
++            return@Interceptor response.newBuilder()
++                .removeHeader("Content-Length")
++                .removeHeader("Content-Type")
++                .body(output.asResponseBody(JPEG_MEDIA, output.size))
++                .build()
++        }
++
++        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
++        if (bitmap != null) {
++            val output = Buffer()
++            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output.outputStream())
++            bitmap.recycle()
++
++            return@Interceptor response.newBuilder()
++                .removeHeader("Content-Encoding")
++                .header("Content-Type", JPEG_MEDIA.toString())
++                .header("Content-Length", output.size.toString())
++                .body(output.asResponseBody(JPEG_MEDIA, output.size))
++                .build()
++        }
++
++        response.newBuilder()
++            .removeHeader("Content-Encoding")
++            .removeHeader("Content-Length")
++            .removeHeader("Content-Type")
++            .body(bytes.toResponseBody(bodyMediaType))
++            .build()
++    }
++
++    private fun decodeEncodedBytes(bytes: ByteArray, seed: Int, length: Int, algo: String?): ByteArray {
++        if (algo != "2") {
++            return decodeWithLcg(bytes, seed, length)
++        }
++
++        val candidates = listOf(
++            decodeWithXorshift(bytes, seed or 1, length, false),
++            decodeWithXorshift(bytes, seed, length, false),
++            decodeWithXorshift(bytes, seed or 1, length, true),
++            decodeWithLcg(bytes, seed, length),
++        )
++        return candidates.firstOrNull { it.hasImageSignature() } ?: candidates.first()
++    }
++
++    private fun decodeWithXorshift(bytes: ByteArray, initialState: Int, length: Int, highByte: Boolean): ByteArray {
++        val result = bytes.copyOf()
++        var state = initialState
++        val limit = minOf(result.size, length)
++        for (i in 0 until limit) {
++            state = nextXorshiftState(state)
++            val key = if (highByte) state ushr 24 else state and 0xFF
++            result[i] = (result[i].toInt() xor key).toByte()
++        }
++        return result
++    }
++
++    private fun decodeWithLcg(bytes: ByteArray, seed: Int, length: Int): ByteArray {
++        val result = bytes.copyOf()
++        var state = seed
++        val limit = minOf(result.size, length)
++        for (i in 0 until limit) {
++            state = state * ENC_MULTIPLIER + ENC_INCREMENT
++            result[i] = (result[i].toInt() xor (state ushr 24)).toByte()
++        }
++        return result
++    }
++
++    private fun nextXorshiftState(state: Int): Int {
++        var next = state
++        next = next xor (next shl 13)
++        next = next xor (next ushr 17)
++        return next xor (next shl 5)
++    }
++
++    private fun decodeScrambleHash(hash: String?): Int = when (hash?.trim()) {
++        "03632" -> 58414
++        "02900" -> 117532
++        else -> 0
++    }
++
++    private fun ByteArray.hasImageSignature(): Boolean = size >= 12 && (
++        (
++            this[0] == 'R'.code.toByte() && this[1] == 'I'.code.toByte() && this[2] == 'F'.code.toByte() &&
++                this[3] == 'F'.code.toByte() && this[8] == 'W'.code.toByte() && this[9] == 'E'.code.toByte() &&
++                this[10] == 'B'.code.toByte() && this[11] == 'P'.code.toByte()
++            ) ||
++            (this[0] == 0xFF.toByte() && this[1] == 0xD8.toByte()) ||
++            (
++                this[0] == 0x89.toByte() && this[1] == 'P'.code.toByte() && this[2] == 'N'.code.toByte() &&
++                    this[3] == 'G'.code.toByte()
++                )
++        )
++
++    private fun descramble(bitmap: Bitmap, seed: Int, algo: String?): Bitmap {
++        val width = bitmap.width
++        val height = bitmap.height
++        val tileW = width / GRID_COLS
++        val tileH = height / GRID_ROWS
++        val order = if (algo == "3") buildOrder(seed, NUM_TILES) else buildOrderLcg(seed, NUM_TILES)
++        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
++        val canvas = Canvas(output)
++        canvas.drawBitmap(bitmap, 0f, 0f, null)
++        for (dstIdx in 0 until NUM_TILES) {
++            val srcIdx = order[dstIdx]
++            val srcCol = srcIdx % GRID_COLS
++            val srcRow = srcIdx / GRID_COLS
++            val dstCol = dstIdx % GRID_COLS
++            val dstRow = dstIdx / GRID_COLS
++            val srcRect = Rect(srcCol * tileW, srcRow * tileH, (srcCol + 1) * tileW, (srcRow + 1) * tileH)
++            val dstRect = Rect(dstCol * tileW, dstRow * tileH, (dstCol + 1) * tileW, (dstRow + 1) * tileH)
++            canvas.drawBitmap(bitmap, srcRect, dstRect, null)
++        }
++        return output
++    }
++
++    private fun buildOrder(seed: Int, n: Int): IntArray {
++        val arr = IntArray(n) { it }
++        var state = seed or 1
++        for (i in n - 1 downTo 1) {
++            state = state xor (state shl 13)
++            state = state xor (state ushr 17)
++            state = state xor (state shl 5)
++            val j = (state.toLong() and 0xFFFFFFFFL) % (i + 1)
++            val tmp = arr[i]
++            arr[i] = arr[j.toInt()]
++            arr[j.toInt()] = tmp
++        }
++        return IntArray(n).also { inverse ->
++            for (i in arr.indices) {
++                inverse[arr[i]] = i
++            }
++        }
++    }
++
++    private fun buildOrderLcg(seed: Int, n: Int): IntArray {
++        val arr = IntArray(n) { it }
++        var state = seed
++        for (i in n - 1 downTo 1) {
++            state = state * LCG_MULTIPLIER + LCG_INCREMENT
++            val j = (state.toLong() and 0xFFFFFFFFL) % (i + 1)
++            val tmp = arr[i]
++            arr[i] = arr[j.toInt()]
++            arr[j.toInt()] = tmp
++        }
++        return IntArray(n).also { inverse ->
++            for (i in arr.indices) {
++                inverse[arr[i]] = i
++            }
++        }
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt
+new file mode 100644
+index 00000000..98d3d37e
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/KomaScans.kt
+@@ -0,0 +1,111 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.Page
++import eu.kanade.tachiyomi.source.model.SChapter
++import keiyoushi.utils.tryParse
++import org.jsoup.nodes.Document
++import kotlin.time.Instant
++
++internal class KomaScans(private val get: suspend (String) -> Document?) {
++    suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
++        val candidates = setOf(title.slug.replace(comicKPrefix, ""), title.displayTitle.slug())
++        val savedSlug = saved.firstOrNull()?.url?.substringAfter("koma/")?.substringBefore('/')
++        val names = title.searchNames.map { it.slug() }.filter(String::isNotEmpty).toSet()
++        for (slug in candidates.sortedByDescending { it == savedSlug }) {
++            if (!validSlug.matches(slug)) continue
++            val url = "$HOST/en/series/$slug"
++            val first = get(url) ?: continue
++            val canonical = first.selectFirst("link[rel=canonical]")?.attr("href")
++            if (canonical != null && canonical != url) continue
++            val heading = first.selectFirst("#series-title")?.text() ?: continue
++            if (heading.slug() !in names) continue
++            // KOMA's publication date tracks uploads. Only the series format can corroborate the title.
++            val format = seriesType.find(first.title())?.groupValues?.get(1)?.lowercase()
++            if (format != null && title.format != null && format != title.format) continue
++            return archive(slug, heading, first, saved)
++        }
++        return emptyList()
++    }
++
++    private suspend fun archive(slug: String, heading: String, first: Document, saved: List<SChapter>): List<SChapter> {
++        val summary = first.selectFirst("#chapters-heading")?.text().orEmpty()
++        val total = chapterCount.find(summary)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull()
++        val chapters = mutableListOf<SChapter>()
++        val seen = mutableSetOf<String>()
++        var doc = first
++        var page = 1
++        while (true) {
++            // Recommendations outside the list also contain chapter navigation links.
++            val rows = doc.select("[data-chapter-list] a[data-koma-chapter-navigation]:has(b)")
++            check(rows.isNotEmpty() || (page == 1 && total == 0)) { "Missing KOMA Scans chapter list" }
++            for (row in rows) {
++                val path = row.attr("href").removePrefix(HOST)
++                val id = "koma/" + path.removePrefix("/en/read/")
++                check(path.startsWith("/en/read/$slug/") && release.matches(id) && seen.add(id)) {
++                    "Invalid or repeated KOMA Scans chapter"
++                }
++                val status = row.attr("data-status") + " " + row.select("span:not(.sr-only)").text()
++                if (row.attr("aria-disabled") == "true" || unavailable.containsMatchIn(status)) continue
++                val number = row.selectFirst("b")!!.text().removePrefix("Chapter").trim()
++                chapters += SChapter.create().apply {
++                    url = id
++                    name = "Chapter $number · KOMA Scans"
++                    chapter_number = number.toFloat()
++                    scanlator = "KOMA Scans"
++                    date_upload = Instant.tryParse(row.selectFirst("time[datetime]")?.attr("datetime"))
++                }
++            }
++            val next = doc.selectFirst("a[rel=next]")?.attr("href")?.removePrefix(HOST) ?: break
++            check(next == "/en/series/$slug?chapters=${page + 1}" && (total == null || seen.size < total)) {
++                "Invalid KOMA Scans archive link"
++            }
++            // A matching boundary and complete count let library updates skip older pages.
++            if (page == 1 && total != null && seen.size == chapters.size && saved.any { it.url == chapters.last().url }) {
++                val older = saved.filter { it.url.startsWith("koma/$slug/") && release.matches(it.url) && it.url !in seen }
++                    .distinctBy { it.url }
++                if (chapters.size + older.size == total && older.all { it.chapter_number < chapters.last().chapter_number }) {
++                    return chapters + older.sortedByDescending { it.chapter_number }
++                }
++            }
++            page++
++            doc = checkNotNull(get(HOST + next)) { "Missing KOMA Scans archive page" }
++            check(doc.selectFirst("#series-title")?.text()?.removeSuffix(" - Chapters Page $page") == heading) {
++                "KOMA Scans archive returned another series"
++            }
++        }
++        check(total == null || seen.size == total) { "Incomplete KOMA Scans archive" }
++        return chapters
++    }
++
++    fun webUrl(chapter: SChapter): String {
++        require(release.matches(chapter.url)) { "Invalid KOMA Scans chapter link" }
++        return "$HOST/en/read/" + chapter.url.removePrefix("koma/")
++    }
++
++    suspend fun pages(chapter: SChapter): List<Page> {
++        val url = webUrl(chapter)
++        val doc = get(url) ?: return emptyList()
++        val canonical = doc.selectFirst("link[rel=canonical]")?.attr("href")
++        check(canonical == null || canonical == url) { "KOMA Scans returned a different chapter" }
++        return doc.select("[data-reader-pages] [data-reader-page-index]").mapIndexed { index, figure ->
++            val src = figure.selectFirst("img[src]")?.attr("src").orEmpty()
++            check(figure.attr("data-reader-page-index").toIntOrNull() == index && src.startsWith("https://media.komascans.com/chapters/")) {
++                "Invalid KOMA Scans page ${index + 1}"
++            }
++            Page(index, imageUrl = src)
++        }
++    }
++
++    private fun String.slug() = lowercase().replace(punctuation, "-").trim('-')
++
++    private companion object {
++        const val HOST = "https://komascans.com"
++        val comicKPrefix = Regex("^0[0-9]+-")
++        val punctuation = Regex("""[^\p{L}\p{N}]+""")
++        val validSlug = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
++        val release = Regex("koma/${validSlug.pattern}/chapter-[0-9]+(?:-[0-9]+)*")
++        val seriesType = Regex("Read (Manga|Manhwa|Manhua) Online", RegexOption.IGNORE_CASE)
++        val chapterCount = Regex("""([0-9,]+) chapters?\b""")
++        val unavailable = Regex("""\b(upcoming|preview|locked)\b""", RegexOption.IGNORE_CASE)
++    }
++}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ReaderModels.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ReaderModels.kt
+new file mode 100644
+index 00000000..b4739bcb
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ReaderModels.kt
+@@ -0,0 +1,200 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import eu.kanade.tachiyomi.source.model.SChapter
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.intOrNull
++import kotlinx.serialization.json.put
++import java.util.Calendar
++
++const val CHAPTER_ID_MEMO = "chapterId"
++const val CHAPTER_VOTES_MEMO = "votes"
++const val CHAPTER_OFFICIAL_MEMO = "official"
++const val CHAPTER_GROUP_ID_MEMO = "groupId"
++
++@Serializable
++internal class Manga(
++    val hid: String,
++    val title: String,
++    val altTitles: List<String> = emptyList(),
++    val type: String = "",
++    val year: Int? = null,
++    val links: Map<String, String?>? = null,
++    val hasChapters: Boolean? = null,
++)
++
++@Serializable
++internal class SearchResponse(val result: Items) {
++    @Serializable
++    class Items(val items: List<Manga> = emptyList())
++}
++
++@Serializable
++class ChapterList(
++    val chapters: List<Chapter>,
++    val complete: Boolean,
++    val error: String? = null,
++    val partial: Boolean = false,
++)
++
++private const val ARCHIVE_COUNT = "comicKArchiveCount"
++
++internal fun SChapter.releaseId() = (memo[CHAPTER_ID_MEMO] as? JsonPrimitive)?.intOrNull
++    ?: url.substringAfterLast('/').substringBefore("-chapter-").toIntOrNull()
++
++// Require a full archive from this extension before enabling incremental fetching.
++// In particular, a 1.6.72 list may have been filtered by group or chapter number.
++internal fun List<SChapter>.knownReleaseIds(): List<Int> {
++    if (none { (it.memo[ARCHIVE_COUNT] as? JsonPrimitive)?.intOrNull == size }) return emptyList()
++    return mapNotNull { it.releaseId() }.distinct().takeIf { it.size == size }.orEmpty()
++}
++
++internal fun ChapterList.releases(slug: String, saved: List<SChapter>, incremental: Boolean): List<SChapter> {
++    if (!complete || (partial && !incremental)) throw Exception(error ?: "COMIX returned an incomplete chapter list.")
++    val existing = saved.associateBy { it.releaseId() }
++    val fresh = chapters.distinctBy { it.id }.map { row ->
++        row.toSChapter(slug).apply {
++            existing[row.id]?.let { old ->
++                // Keep progress and the original timestamp if the provider changed the title slug.
++                url = old.url
++                if (old.date_upload > 0) date_upload = old.date_upload
++            }
++        }
++    }
++    val releases = (if (partial) fresh + saved else fresh)
++        .distinctBy { it.releaseId() }
++        .sortedWith(compareByDescending<SChapter> { it.chapter_number }.thenByDescending { it.releaseId() })
++    val groups = releases.groupingBy { it.chapter_number to it.scanlator }.eachCount()
++    return releases.mapIndexed { index, chapter ->
++        val group = chapter.scanlator.orEmpty()
++        val suffix = " · " + group
++        val label = if (groups.getValue(chapter.chapter_number to chapter.scanlator) > 1) {
++            suffix + " #" + chapter.releaseId()
++        } else {
++            suffix
++        }
++        val base = (chapter.memo["comicKChapterName"] as? JsonPrimitive)?.content ?: chapter.name
++        val count = (chapter.memo[ARCHIVE_COUNT] as? JsonPrimitive)?.intOrNull
++        if (chapter.name == base + label && count == releases.size.takeIf { index == 0 }) {
++            return@mapIndexed chapter
++        }
++        SChapter.create().apply {
++            url = chapter.url
++            name = base + label
++            chapter_number = chapter.chapter_number
++            scanlator = chapter.scanlator
++            date_upload = chapter.date_upload
++            memo = buildJsonObject {
++                chapter.memo.forEach { (key, value) -> if (key != ARCHIVE_COUNT) put(key, value) }
++                put("comicKChapterName", base)
++                if (index == 0) put(ARCHIVE_COUNT, releases.size)
++            }
++        }
++    }
++}
++
++@Serializable
++class Chapter(
++    val id: Int,
++    val url: String = "",
++    val number: Double,
++    private val name: String = "",
++    val votes: Int = 0,
++    private val createdAtFormatted: String = "",
++    val group: ScanlationGroup? = null,
++    val groupId: Int? = null,
++    val isOfficial: Boolean = false,
++) {
++    @Serializable
++    class ScanlationGroup(
++        val id: Int? = null,
++        val name: String? = null,
++    )
++
++    fun toSChapter(mangaSlug: String) = SChapter.create().apply {
++        url = this@Chapter.url.indexOf("/title/").let { index ->
++            if (index != -1) {
++                this@Chapter.url.substring(index + 1)
++            } else {
++                "title/$mangaSlug/${this@Chapter.id}-chapter-${number.toString().removeSuffix(".0")}"
++            }
++        }
++        memo = buildJsonObject {
++            put(CHAPTER_ID_MEMO, this@Chapter.id)
++            put(CHAPTER_VOTES_MEMO, votes)
++            put(CHAPTER_OFFICIAL_MEMO, isOfficial)
++            (group?.id ?: groupId)?.let { put(CHAPTER_GROUP_ID_MEMO, it) }
++        }
++        name = buildString {
++            append("Chapter ")
++            append(this@Chapter.number.toString().removeSuffix(".0"))
++            this@Chapter.name.takeUnless { it.isEmpty() }?.let { append(": $it") }
++        }
++        date_upload = parseRelativeDate(this@Chapter.createdAtFormatted)
++        chapter_number = this@Chapter.number.toFloat()
++        scanlator = this@Chapter.group?.name?.trim()?.takeIf(String::isNotBlank)
++            ?: if (this@Chapter.isOfficial) "Official" else (group?.id ?: groupId)?.takeIf { it > 0 }?.let { "Group #$it" } ?: "Unknown"
++    }
++}
++
++@Serializable
++class ChapterPages(
++    val baseUrl: String = "",
++    val items: List<PageDto>,
++    private val alt: List<String>? = null,
++    private val node: String? = null,
++    private val alt2: String? = null,
++    @SerialName("alt_node") private val altNode: String? = null,
++) {
++    // Alt hosts in the site reader's retry order
++    fun altHosts(host: String, index: Int): List<String> {
++        val label = host.substringBefore('.')
++        if (altNode != null || alt2 != null) {
++            val domains = listOfNotNull(
++                host.substringAfter('.'),
++                alt?.takeIf { it.isNotEmpty() }?.let { it[index % it.size] },
++                alt2,
++            ).distinct()
++            return listOfNotNull(label, altNode).distinct()
++                .flatMap { node -> domains.map { "$node.$it" } }
++                .filter { it != host }
++        }
++        if (alt.isNullOrEmpty()) return emptyList()
++        val start = index % alt.size
++        val domains = alt.drop(start) + alt.take(start)
++        val hosts = domains.map { "$label.$it" } + domains.map { "${node ?: label}.$it" }
++        return List(6) { hosts[it % hosts.size] }
++    }
++
++    @Serializable
++    class PageDto(
++        val url: String,
++        val s: Int = 0,
++    )
++}
++
++private val DATE_REGEX = Regex("""^(\d+)\s*(s|m|h|d|w|mo|mos|y|yr|yrs|min|mins|sec|secs|hr|hrs|day|days|week|weeks|month|months|year|years)$""")
++
++// Relative site date ("2w ago"); with latest, the latest time the text can stand for
++fun parseRelativeDate(dateStr: String, latest: Boolean = false): Long {
++    if (dateStr.isEmpty()) return 0L
++    val trimmed = dateStr.trim().lowercase().removeSuffix(" ago")
++    val match = DATE_REGEX.find(trimmed) ?: return 0L
++
++    val amount = (match.groupValues[1].toIntOrNull() ?: return 0L) - if (latest) 1 else 0
++    val unit = match.groupValues[2]
++
++    val calendar = Calendar.getInstance()
++    when (unit) {
++        "s", "sec", "secs" -> calendar.add(Calendar.SECOND, -amount)
++        "m", "min", "mins" -> calendar.add(Calendar.MINUTE, -amount)
++        "h", "hr", "hrs" -> calendar.add(Calendar.HOUR_OF_DAY, -amount)
++        "d", "day", "days" -> calendar.add(Calendar.DAY_OF_YEAR, -amount)
++        "w", "week", "weeks" -> calendar.add(Calendar.WEEK_OF_YEAR, -amount)
++        "mo", "mos", "month", "months" -> calendar.add(Calendar.MONTH, -amount)
++        "y", "yr", "yrs", "year", "years" -> calendar.add(Calendar.YEAR, -amount)
++    }
++    return calendar.timeInMillis
++}
 diff --git a/src/en/comix/assets/chapter_list.js b/src/en/comix/assets/chapter_list.js
 index d7dad967..a794f1bc 100644
 --- a/src/en/comix/assets/chapter_list.js
@@ -657,7 +3183,7 @@ index c9cbd865..05268fef 100644
  
      const start = () => read().catch((e) => {
 diff --git a/src/en/comix/build.gradle.kts b/src/en/comix/build.gradle.kts
-index 523b26a1..02a13fd1 100644
+index 523b26a1..9a7ff02c 100644
 --- a/src/en/comix/build.gradle.kts
 +++ b/src/en/comix/build.gradle.kts
 @@ -6,7 +6,7 @@ plugins {
@@ -665,26 +3191,15 @@ index 523b26a1..02a13fd1 100644
  keiyoushi {
      name = "Comix"
 -    versionCode = 54
-+    versionCode = 72
++    versionCode = 73
      contentWarning = ContentWarning.MIXED
      libVersion = "1.6"
  
-@@ -14,13 +14,26 @@ keiyoushi {
+@@ -14,13 +14,15 @@ keiyoushi {
          lang = "en"
          baseUrl {
              mirrors(
 -                "https://comix.to",
-+                "https://comix.li",
-+                "https://comix.ws",
-+            )
-+        }
-+    }
-+
-+    source {
-+        name = "ComicK (via COMIX)"
-+        lang = "en"
-+        baseUrl {
-+            mirrors(
 +                "https://comix.li",
                  "https://comix.ws",
              )
@@ -719,235 +3234,11 @@ index 00000000..3f1d204a
 +    .filter { CHAPTER_LIST_DEDUPLICATED_MEMO in it.memo }
 +    .maxByOrNull { it.chapter_number }
 +    ?.memo
-diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt
-new file mode 100644
-index 00000000..ee29205b
---- /dev/null
-+++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt
-@@ -0,0 +1,210 @@
-+package eu.kanade.tachiyomi.extension.en.comix
-+
-+import eu.kanade.tachiyomi.source.model.MangasPage
-+import eu.kanade.tachiyomi.source.model.SChapter
-+import eu.kanade.tachiyomi.source.model.SManga
-+import eu.kanade.tachiyomi.source.model.SMangaUpdate
-+import kotlinx.serialization.SerialName
-+import kotlinx.serialization.Serializable
-+import kotlinx.serialization.json.JsonPrimitive
-+import kotlinx.serialization.json.buildJsonObject
-+import kotlinx.serialization.json.put
-+import okhttp3.HttpUrl
-+import okhttp3.HttpUrl.Companion.toHttpUrl
-+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-+
-+private const val SLUG = "comicKSlug"
-+private const val READER = "comicKComixId"
-+private const val PAGE_SIZE = 25
-+private val readerId = Regex("[a-z0-9]+")
-+private val ratings = listOf("safe", "suggestive", "erotica", "pornographic")
-+
-+internal class ComicKCatalog(
-+    maxRating: String,
-+    private val request: suspend (HttpUrl) -> List<ComicKTitle>,
-+    private val searchReader: suspend (String) -> List<Manga>,
-+    private val readChapters: suspend (SManga, List<SChapter>) -> List<SChapter>,
-+) {
-+    private val allowed = when (maxRating) {
-+        "", "pornographic" -> ratings
-+        else -> ratings.take((ratings.indexOf(maxRating) + 1).coerceAtLeast(1))
-+    }
-+
-+    private suspend fun search(query: String, page: Int = 1, latest: Boolean = false): List<ComicKTitle> {
-+        val url = "https://api.comick.dev/v1.0/search".toHttpUrl().newBuilder().apply {
-+            addQueryParameter("media_type", "manga")
-+            addQueryParameter("limit", PAGE_SIZE.toString())
-+            addQueryParameter("page", page.toString())
-+            if (query.isNotEmpty()) {
-+                addQueryParameter("q", query)
-+            } else {
-+                addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
-+            }
-+            allowed.forEach { addQueryParameter("content_rating", it) }
-+        }.build()
-+        return request(url)
-+    }
-+
-+    suspend fun browse(page: Int, query: String = "", latest: Boolean = false): MangasPage {
-+        if (query.isNotEmpty() && page > 1) return MangasPage(emptyList(), false)
-+        val rows = search(query, page, latest)
-+        val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
-+        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && rows.size >= PAGE_SIZE)
-+    }
-+
-+    suspend fun byUrl(url: HttpUrl): SManga? {
-+        if (url.host != "comick.dev" || url.pathSegments.firstOrNull() != "comic") return null
-+        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
-+        return search(slug).singleOrNull { it.isManga && it.slug == slug && it.contentRating in allowed }?.toManga()
-+    }
-+
-+    private suspend fun lookup(manga: SManga): ComicKTitle {
-+        val hid = manga.url.removePrefix("/comic/")
-+        val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content
-+        for (term in listOfNotNull(manga.title, slug).distinct().filter(String::isNotBlank)) {
-+            search(term).firstOrNull { it.isManga && it.hid == hid && it.contentRating in allowed }?.let { return it }
-+        }
-+        throw Exception("ComicK could not find this title. Check the content rating setting or refresh the series.")
-+    }
-+
-+    private suspend fun match(title: ComicKTitle): String {
-+        for (name in title.searchNames.take(2)) {
-+            title.match(searchReader(name))?.let { return it }
-+        }
-+        throw Exception("No matching COMIX chapters found for " + title.displayTitle + ". Try Global Search.")
-+    }
-+
-+    suspend fun update(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean): SMangaUpdate {
-+        val savedId = (manga.memo[READER] as? JsonPrimitive)?.content?.takeIf { readerId.matches(it) }
-+        // The app can replace the manga memo with a fresh search result. Existing chapters
-+        // still identify the reader, so library updates need no second title search.
-+        val chapterIds = chapters.mapNotNull {
-+            it.url.takeIf { path -> path.startsWith("title/") }?.substringAfter("title/")
-+                ?.substringBefore('/')?.substringBefore('-')?.takeIf(readerId::matches)
-+        }.toSet()
-+        if (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds)) {
-+            throw Exception("Saved chapters belong to different COMIX titles. Check this series before refreshing.")
-+        }
-+        val existing = savedId ?: chapterIds.singleOrNull()
-+        val entry = if (fetchDetails || existing == null) lookup(manga) else null
-+        val id = existing ?: if (fetchChapters) match(checkNotNull(entry)) else null
-+        val result = if (fetchChapters) {
-+            val reader = SManga.create().apply { url = "/" + checkNotNull(id) }
-+            readChapters(reader, chapters)
-+        } else {
-+            chapters
-+        }
-+        val updated = if (fetchDetails) checkNotNull(entry).toManga() else manga
-+        if (id != null && (savedId != id || fetchDetails)) {
-+            updated.memo = buildJsonObject {
-+                updated.memo.forEach { (key, value) -> put(key, value) }
-+                put(READER, id)
-+            }
-+        }
-+        return SMangaUpdate(updated, result)
-+    }
-+
-+    companion object {
-+        fun webUrl(manga: SManga): String {
-+            val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content ?: manga.url.substringAfterLast('/')
-+            return "https://comick.dev/comic".toHttpUrl().newBuilder().addPathSegment(slug).build().toString()
-+        }
-+    }
-+}
-+
-+@Serializable
-+internal class ComicKTitle(
-+    val hid: String,
-+    val slug: String,
-+    private val title: String,
-+    @SerialName("media_type") private val mediaType: String? = null,
-+    @SerialName("content_rating") val contentRating: String? = null,
-+    @SerialName("last_chapter") private val lastChapter: JsonPrimitive? = null,
-+    @SerialName("external_ids") private val externalIds: Map<String, String?>? = null,
-+    @SerialName("md_titles") private val titles: List<Alias>? = null,
-+    @SerialName("md_covers") private val covers: List<Cover>? = null,
-+    private val desc: String? = null,
-+    private val country: String? = null,
-+    private val year: Int? = null,
-+    private val status: Int? = null,
-+) {
-+    @Serializable
-+    class Alias(val title: String, val lang: String? = null, @SerialName("is_default") val preferred: Boolean = false)
-+
-+    @Serializable
-+    class Cover(val b2key: String? = null)
-+
-+    val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
-+
-+    val displayTitle: String
-+        get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
-+            ?: titles?.firstOrNull { it.lang == "en" }?.title ?: title
-+
-+    val searchNames: List<String>
-+        get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
-+            .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
-+
-+    private val format: String?
-+        get() = when (country) {
-+            "kr" -> "manhwa"
-+            "jp" -> "manga"
-+            "cn", "tw" -> "manhua"
-+            else -> null
-+        }
-+
-+    fun toManga() = SManga.create().apply {
-+        url = "/comic/" + hid
-+        title = displayTitle
-+        memo = buildJsonObject { put(SLUG, slug) }
-+        thumbnail_url = covers?.firstOrNull()?.b2key?.takeIf { it.isNotBlank() }?.let {
-+            "https://meo.comick.pictures".toHttpUrl().newBuilder().addPathSegment(it).build().toString()
-+        }
-+        status = when (this@ComicKTitle.status) {
-+            1 -> SManga.ONGOING
-+            2 -> SManga.COMPLETED
-+            3 -> SManga.ON_HIATUS
-+            4 -> SManga.CANCELLED
-+            else -> SManga.UNKNOWN
-+        }
-+        genre = format?.replaceFirstChar { it.uppercase() }
-+        description = buildString {
-+            lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
-+                append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
-+            }
-+            append("Readable chapters come from COMIX.")
-+            desc?.takeIf(String::isNotBlank)?.let { append("\n\n").append(it) }
-+        }
-+    }
-+
-+    fun match(candidates: List<Manga>): String? {
-+        val strong = mutableSetOf<String>()
-+        val byName = mutableSetOf<String>()
-+        val names = searchNames.map { it.normalizedTitle() }.filter(String::isNotEmpty).toSet()
-+        for (candidate in candidates) {
-+            if (!readerId.matches(candidate.hid) || candidate.hasChapters == false) continue
-+            val shared = candidate.links.orEmpty().mapNotNull { (key, link) ->
-+                val external = trackerKeys[key]?.let { externalIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-+                val path = link?.toHttpUrlOrNull()?.pathSegments ?: return@mapNotNull null
-+                val actual = path.getOrNull(if (key == "mb") 0 else 1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-+                external == actual
-+            }
-+            if (shared.isNotEmpty()) {
-+                if (shared.all { it }) strong.add(candidate.hid)
-+                continue
-+            }
-+            if (year == null || year != candidate.year || format != candidate.type) continue
-+            if ((listOf(candidate.title) + candidate.altTitles).any { it.normalizedTitle() in names }) {
-+                byName.add(candidate.hid)
-+            }
-+        }
-+        if (strong.size > 1 || (strong.isEmpty() && byName.size > 1)) {
-+            throw Exception("Multiple COMIX series match " + displayTitle + ". Use Global Search to choose one.")
-+        }
-+        return strong.singleOrNull() ?: byName.singleOrNull()
-+    }
-+
-+    companion object {
-+        private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
-+        private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
-+    }
-+}
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-index b9bc9c66..bf1c643e 100644
+index b9bc9c66..eacbdec7 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
- import eu.kanade.tachiyomi.source.model.SManga
- import eu.kanade.tachiyomi.source.model.SMangaUpdate
- import keiyoushi.annotation.Source
-+import keiyoushi.network.get
- import keiyoushi.network.rateLimit
- import keiyoushi.source.KeiSource
- import keiyoushi.utils.NativeWebViewApi
-@@ -23,7 +24,6 @@ import keiyoushi.utils.booleanOrNull
+@@ -23,7 +23,6 @@ import keiyoushi.utils.booleanOrNull
  import keiyoushi.utils.firstInstanceOrNull
  import keiyoushi.utils.getPreferencesLazy
  import keiyoushi.utils.int
@@ -955,63 +3246,8 @@ index b9bc9c66..bf1c643e 100644
  import keiyoushi.utils.parseAs
  import keiyoushi.utils.runWebView
  import keiyoushi.utils.string
-@@ -55,6 +55,31 @@ abstract class Comix :
-     ConfigurableSource {
- 
-     private val preferences: SharedPreferences by getPreferencesLazy()
-+    private val isComicK get() = name == "ComicK (via COMIX)"
-+
-+    private fun catalog() = ComicKCatalog(
-+        maxRating = preferences.contentRating(),
-+        request = { url ->
-+            val catalogHeaders = headers.newBuilder()
-+                .set("Origin", "https://comick.dev")
-+                .set("Referer", "https://comick.dev/")
-+                .set("Accept", "application/json")
-+                .build()
-+            client.get(url, catalogHeaders).parseAs<List<ComicKTitle>>()
-+        },
-+        searchReader = { title ->
-+            val url = baseUrl.toHttpUrl().newBuilder()
-+                .addPathSegment("browse")
-+                .addQueryParameter("q", title)
-+                .addQueryParameter("sort", "relevance:desc")
-+                .addQueryParameter("page", "1")
-+                .build()
-+            browseResults(url).result.items
-+        },
-+        readChapters = { reader, chapters ->
-+            fetchComixUpdate(reader, chapters, fetchDetails = false, fetchChapters = true).chapters
-+        },
-+    )
- 
-     private val tagIdCache = object : LinkedHashMap<String, List<String>>(
-         TAG_ID_CACHE_SIZE,
-@@ -68,7 +93,9 @@ abstract class Comix :
-         .addInterceptor(::altHostFallback)
-         .addInterceptor { chain ->
-             val request = chain.request()
--            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost) {
-+            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
-+                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures"
-+            ) {
-                 return@addInterceptor chain.proceed(request)
-             }
- 
-@@ -89,7 +116,7 @@ abstract class Comix :
-             }
-             response
-         }
--        .rateLimit(2) { it.host == baseUrlHost }
-+        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
-         .rateLimit(5)
- 
-     private val baseUrlHost get() = baseUrl.toHttpUrl().host
-@@ -171,9 +198,10 @@ abstract class Comix :
-     override fun Headers.Builder.configureHeaders() = add("Accept", "*/*")
- 
+@@ -173,7 +172,7 @@ abstract class Comix :
      override suspend fun getPopularManga(page: Int): MangasPage {
-+        if (isComicK) return catalog().browse(page)
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
 -            addQueryParameter("order[score]", "desc")
@@ -1019,7 +3255,7 @@ index b9bc9c66..bf1c643e 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -181,35 +209,15 @@ abstract class Comix :
+@@ -181,35 +180,10 @@ abstract class Comix :
      }
  
      private suspend fun getMangaListFromBrowse(url: HttpUrl): MangasPage {
@@ -1033,7 +3269,8 @@ index b9bc9c66..bf1c643e 100644
 -        val expectedKeyword = JSONObject.quote(
 -            url.queryParameter("q") ?: url.queryParameter("keyword").orEmpty(),
 -        )
--        val searchResponse = runInWebView(
++        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
+         val searchResponse = runInWebView(
 -            url = url.toString(),
 -            pageScript = { _, _, _ ->
 -                """
@@ -1052,19 +3289,12 @@ index b9bc9c66..bf1c643e 100644
 -                })();
 -                """.trimIndent()
 -            },
-+        val results = browseResults(url).result
-+        return MangasPage(results.items.map { it.toBasicSManga(baseUrl, preferences.posterQuality()) }, results.hasNextPage())
-+    }
-+
-+    private suspend fun browseResults(url: HttpUrl): SearchResponse {
-+        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
-+        return runInWebView(
 +            url = url.joinBrowseParameters().toString(),
 +            operation = "browse results",
              buildScript = { passPayloadName ->
                  """
                      (function () {
-@@ -255,8 +263,9 @@ abstract class Comix :
+@@ -255,8 +229,9 @@ abstract class Comix :
                          const shouldCaptureUrl = rawUrl => {
                              try {
                                  const url = new URL(rawUrl || '', window.location.origin);
@@ -1075,7 +3305,7 @@ index b9bc9c66..bf1c643e 100644
                                  return url.searchParams.get('keyword') === expectedKeyword;
                              } catch (e) {
                                  return false;
-@@ -269,7 +278,7 @@ abstract class Comix :
+@@ -269,7 +244,7 @@ abstract class Comix :
                                  return originalFetch.apply(this, arguments).then(response => {
                                      try {
                                          const url = response && response.url || '';
@@ -1084,7 +3314,7 @@ index b9bc9c66..bf1c643e 100644
                                              response.clone().text().then(captureText).catch(() => {});
                                          }
                                      } catch (e) {}
-@@ -287,7 +296,16 @@ abstract class Comix :
+@@ -287,7 +262,16 @@ abstract class Comix :
                          XMLHttpRequest.prototype.send = function () {
                              this.addEventListener('load', function () {
                                  try {
@@ -1102,19 +3332,17 @@ index b9bc9c66..bf1c643e 100644
                                          captureText(this.responseText);
                                      }
                                  } catch (e) {}
-@@ -309,17 +327,13 @@ abstract class Comix :
-                 """.trimIndent()
-             },
+@@ -311,7 +295,7 @@ abstract class Comix :
          ).parseAs<SearchResponse>()
--
--        val mangaList = searchResponse.result.items.map {
--            it.toBasicSManga(preferences.posterQuality())
--        }
--        return MangasPage(mangaList, searchResponse.result.hasNextPage())
-     }
  
+         val mangaList = searchResponse.result.items.map {
+-            it.toBasicSManga(preferences.posterQuality())
++            it.toBasicSManga(baseUrl, preferences.posterQuality())
+         }
+         return MangasPage(mangaList, searchResponse.result.hasNextPage())
+     }
+@@ -319,7 +303,7 @@ abstract class Comix :
      override suspend fun getLatestUpdates(page: Int): MangasPage {
-+        if (isComicK) return catalog().browse(page, latest = true)
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
 -            addQueryParameter("order[chapter_updated_at]", "desc")
@@ -1122,16 +3350,15 @@ index b9bc9c66..bf1c643e 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -327,6 +341,8 @@ abstract class Comix :
+@@ -327,6 +311,7 @@ abstract class Comix :
      }
  
      override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
 +        val keyword = query.trim()
-+        if (isComicK) return catalog().browse(page, keyword)
          val authorIds = filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state
              ?.let { resolveTagIdsForNames("author", it) }
              .orEmpty()
-@@ -341,23 +357,24 @@ abstract class Comix :
+@@ -341,23 +326,24 @@ abstract class Comix :
          val url = baseUrl.toHttpUrl().newBuilder()
              .addPathSegment("browse")
              .apply {
@@ -1164,17 +3391,16 @@ index b9bc9c66..bf1c643e 100644
  
                  addQueryParameter("page", page.toString())
              }.build()
-@@ -366,7 +383,8 @@ abstract class Comix :
+@@ -366,7 +352,7 @@ abstract class Comix :
      }
  
      override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
 -        if (url.host.removePrefix("www.") != baseUrl.toHttpUrl().host.removePrefix("www.")) return null
-+        if (isComicK) return catalog().byUrl(url)
 +        if (!isComixHost(url.host, baseUrlHost)) return null
          if (url.pathSegments.size < 2 || url.pathSegments[0] != "title") return null
  
          val mangaSlug = url.pathSegments[1]
-@@ -404,12 +422,12 @@ abstract class Comix :
+@@ -404,12 +390,12 @@ abstract class Comix :
          val cacheKey = "$type\u0000${name.lowercase()}"
          synchronized(tagIdCache) { tagIdCache[cacheKey] }?.let { return it }
  
@@ -1189,25 +3415,7 @@ index b9bc9c66..bf1c643e 100644
          synchronized(tagIdCache) { tagIdCache[cacheKey] = ids }
          return ids
      }
-@@ -419,6 +437,17 @@ abstract class Comix :
-         chapters: List<SChapter>,
-         fetchDetails: Boolean,
-         fetchChapters: Boolean,
-+    ): SMangaUpdate = if (isComicK) {
-+        catalog().update(manga, chapters, fetchDetails, fetchChapters)
-+    } else {
-+        fetchComixUpdate(manga, chapters, fetchDetails, fetchChapters)
-+    }
-+
-+    private suspend fun fetchComixUpdate(
-+        manga: SManga,
-+        chapters: List<SChapter>,
-+        fetchDetails: Boolean,
-+        fetchChapters: Boolean,
-     ): SMangaUpdate {
-         var cachedQueries: JsonObject? = null
-         suspend fun getQueries(): JsonObject {
-@@ -430,24 +459,22 @@ abstract class Comix :
+@@ -430,24 +416,22 @@ abstract class Comix :
          val scanlatorBlacklist = preferences.scanlatorBlacklist()
          val blacklistSignature = scanlatorBlacklist.sorted().joinToString(",")
          // List settings live on the newest chapter; browse and search results replace a non-library entry's memo
@@ -1241,7 +3449,7 @@ index b9bc9c66..bf1c643e 100644
              // Site dates are relative ("2w ago"), so keep the date a chapter was first stored with
              val knownDates = chapters.mapNotNull { chapter ->
                  chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
-@@ -455,19 +482,19 @@ abstract class Comix :
+@@ -455,19 +439,19 @@ abstract class Comix :
              val mangaSlug = manga.url.removePrefix("/")
              val fetchStartedAt = System.currentTimeMillis()
              val chapterList = getWebViewChapterList(manga, knownIds)
@@ -1266,7 +3474,7 @@ index b9bc9c66..bf1c643e 100644
              selectChapters(candidates, deduplicateChapters, scanlatorBlacklist).also { selected ->
                  selected.firstOrNull()?.apply {
                      memo = buildJsonObject {
-@@ -475,7 +502,8 @@ abstract class Comix :
+@@ -475,7 +459,8 @@ abstract class Comix :
                          put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
                          put(CHAPTER_LIST_BLACKLIST_MEMO, blacklistSignature)
                          put(CHAPTER_LIST_COMPLETE_MEMO, chapterList.complete)
@@ -1276,7 +3484,7 @@ index b9bc9c66..bf1c643e 100644
                      }
                  }
              }
-@@ -484,7 +512,6 @@ abstract class Comix :
+@@ -484,7 +469,6 @@ abstract class Comix :
          }
          val walked = walkedQueries
          val detail = when {
@@ -1284,7 +3492,7 @@ index b9bc9c66..bf1c643e 100644
              !fetchDetails -> null
              walked != null -> walked.mangaDetail()
              else -> getQueries().mangaDetail()
-@@ -503,9 +530,12 @@ abstract class Comix :
+@@ -503,9 +487,12 @@ abstract class Comix :
      private suspend fun navigateForQueries(url: String): JsonObject {
          val payload = runInWebView(
              url = url,
@@ -1297,7 +3505,7 @@ index b9bc9c66..bf1c643e 100644
                      const raw = document.querySelector('script#initial-data')?.textContent;
                      if (raw) window.$passPayloadName(raw);
                  })();
-@@ -533,6 +563,7 @@ abstract class Comix :
+@@ -533,6 +520,7 @@ abstract class Comix :
      }
  
      private fun parseMangaDetails(detail: Manga): SManga = detail.toSManga(
@@ -1305,23 +3513,7 @@ index b9bc9c66..bf1c643e 100644
          preferences.posterQuality(),
          preferences.alternativeNamesInDescription(),
          preferences.scorePosition(),
-@@ -540,9 +571,13 @@ abstract class Comix :
-         preferences.showTagsInGenres(),
-     )
- 
--    override fun getMangaUrl(manga: SManga): String = "$baseUrl/title${manga.url}"
-+    override fun getMangaUrl(manga: SManga): String = if (isComicK && manga.url.startsWith("/comic/")) {
-+        ComicKCatalog.webUrl(manga)
-+    } else {
-+        "$baseUrl/title${manga.url}"
-+    }
- 
--    override val supportsRelatedMangas = true
-+    override val supportsRelatedMangas get() = !isComicK
- 
-     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
-         val url = getMangaUrl(manga)
-@@ -552,7 +587,7 @@ abstract class Comix :
+@@ -552,7 +540,7 @@ abstract class Comix :
              ?: return emptyList()
  
          return related.parseAs<SearchResponse.Items>().items.map {
@@ -1330,7 +3522,7 @@ index b9bc9c66..bf1c643e 100644
          }
      }
  
-@@ -570,14 +605,50 @@ abstract class Comix :
+@@ -570,14 +558,50 @@ abstract class Comix :
          knownIds: List<Int>,
      ): ChapterList {
          val mangaId = manga.url.removePrefix("/").substringBefore('-')
@@ -1383,7 +3575,7 @@ index b9bc9c66..bf1c643e 100644
      private fun selectChapters(
          allChapters: List<SChapter>,
          shouldDeduplicate: Boolean,
-@@ -653,11 +724,29 @@ abstract class Comix :
+@@ -653,11 +677,29 @@ abstract class Comix :
  
      override suspend fun getPageList(chapter: SChapter): List<Page> {
          val chapterId = chapter.chapterId() ?: throw Exception("Could not find the chapter id")
@@ -1417,13 +3609,7 @@ index b9bc9c66..bf1c643e 100644
      }
  
      private fun buildPages(pages: ChapterPages): List<Page> {
-@@ -677,20 +766,22 @@ abstract class Comix :
-         }
-     }
- 
--    override fun getFilterList(data: JsonElement?) = sourceFilters().getFilterList()
-+    override fun getFilterList(data: JsonElement?) = if (isComicK) FilterList() else sourceFilters().getFilterList()
- 
+@@ -682,15 +724,17 @@ abstract class Comix :
      @OptIn(NativeWebViewApi::class)
      private suspend fun runInWebView(
          url: String,
@@ -1445,7 +3631,7 @@ index b9bc9c66..bf1c643e 100644
          return runWebView(timeout = Duration.INFINITE) {
              userAgent = headers["User-Agent"].orEmpty()
              blockImages = true
-@@ -701,7 +792,7 @@ abstract class Comix :
+@@ -701,7 +745,7 @@ abstract class Comix :
                      ?: return@interceptRequest emptyResponse
                  if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
                  // The solver's own request for this path reads the site's page
@@ -1454,7 +3640,7 @@ index b9bc9c66..bf1c643e 100644
                  if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad) {
                      if (!preferences.solveCaptchas()) {
                          reject(Exception("Open in WebView to solve the captcha, or turn on \"Solve captchas\" in extension settings"))
-@@ -711,13 +802,15 @@ abstract class Comix :
+@@ -711,13 +755,15 @@ abstract class Comix :
                      return@interceptRequest WebResourceResponse("text/html", "utf-8", page.byteInputStream())
                  }
                  val isData = isDataRequest?.invoke(requestUrl) == true
@@ -1471,7 +3657,7 @@ index b9bc9c66..bf1c643e 100644
                      requestUrl.host == "comix.to" ||
                      requestUrl.host.endsWith(".comix.to") ||
                      requestUrl.host == "comix.ws" ||
-@@ -728,15 +821,16 @@ abstract class Comix :
+@@ -728,15 +774,16 @@ abstract class Comix :
  
              jsBridge(bridgeName) { resolve(it) }
              jsBridge(errorBridgeName) { reject(Exception(it)) }
@@ -1495,7 +3681,7 @@ index b9bc9c66..bf1c643e 100644
              // Refuse the site's first-tap ad window
              withNativeWebView { it.settings.setSupportMultipleWindows(true) }
  
-@@ -747,12 +841,7 @@ abstract class Comix :
+@@ -747,12 +794,7 @@ abstract class Comix :
              }
              poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
                  if (System.nanoTime() >= timeoutDeadline.get()) {
@@ -1509,7 +3695,7 @@ index b9bc9c66..bf1c643e 100644
                  } else if (captureScript != null) {
                      evaluateJs(captureScript)
                  }
-@@ -760,6 +849,7 @@ abstract class Comix :
+@@ -760,6 +802,7 @@ abstract class Comix :
  
              // The site's current build flags foreign inline head scripts, so inject with no element left behind
              val startFlagName = "window.${randomName()}"
@@ -1517,7 +3703,7 @@ index b9bc9c66..bf1c643e 100644
              val bootstrapScript = """
                  (() => {
                  if (window.top !== window || $startFlagName) return;
-@@ -768,21 +858,38 @@ abstract class Comix :
+@@ -768,21 +811,38 @@ abstract class Comix :
                  try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                  window.$passPayloadName = payload => window.$bridgeName.post(payload);
                  window.$rejectName = message => window.$errorBridgeName.post(message);
@@ -1559,129 +3745,16 @@ index b9bc9c66..bf1c643e 100644
      private fun HttpUrl.isChapterPagesRequest(): Boolean = pathSegments.size == 4 &&
          pathSegments[0] == "api" &&
          pathSegments[1] == "v1" &&
-@@ -811,55 +918,63 @@ abstract class Comix :
-             setDefaultValue(true)
-         }.let(screen::addPreference)
- 
--        ListPreference(screen.context).apply {
--            key = PREF_POSTER_QUALITY
--            title = "Thumbnail Quality"
--            summary = "Change the quality of the thumbnail. Current: %s."
--            entryValues = arrayOf("small", "medium", "large")
--            entries = arrayOf("Small", "Medium", "Large")
--            setDefaultValue("large")
--        }.let(screen::addPreference)
-+        if (!isComicK) {
-+            ListPreference(screen.context).apply {
-+                key = PREF_POSTER_QUALITY
-+                title = "Thumbnail Quality"
-+                summary = "Change the quality of the thumbnail. Current: %s."
-+                entryValues = arrayOf("small", "medium", "large")
-+                entries = arrayOf("Small", "Medium", "Large")
-+                setDefaultValue("large")
-+            }.let(screen::addPreference)
-+        }
- 
-         ListPreference(screen.context).apply {
-             key = PREF_CONTENT_RATING
-             title = "Content rating"
--            summary = "Maximum content rating shown in popular, latest, and search " +
--                "results. The Content rating filter in search overrides this. " +
--                "Current: %s."
-+            summary = if (isComicK) {
-+                "Maximum content rating for ComicK results. Current setting is %s."
-+            } else {
-+                "Maximum content rating shown in popular, latest, and search " +
-+                    "results. The Content rating filter in search overrides this. " +
-+                    "Current: %s."
-+            }
-             entries = arrayOf("Show all", "Safe only", "Up to Suggestive", "Up to Erotica", "Up to Pornographic")
-             entryValues = arrayOf("", "safe", "suggestive", "erotica", "pornographic")
-             setDefaultValue(DEFAULT_CONTENT_RATING)
-         }.let(screen::addPreference)
- 
--        MultiSelectListPreference(screen.context).apply {
--            key = PREF_DEFAULT_TYPES
--            title = "Default types"
--            summary = "Types to include in popular, latest, and search results. " +
--                "The Type filter in search overrides this."
--            entries = Filters.getTypes().map { it.first }.toTypedArray()
--            entryValues = Filters.getTypes().map { it.second }.toTypedArray()
--            setDefaultValue(Filters.getTypes().map { it.second }.toSet())
--        }.let(screen::addPreference)
--
--        MultiSelectListPreference(screen.context).apply {
--            key = PREF_DEFAULT_DEMOGRAPHICS
--            title = "Default demographics"
+@@ -844,7 +904,7 @@ abstract class Comix :
+         MultiSelectListPreference(screen.context).apply {
+             key = PREF_DEFAULT_DEMOGRAPHICS
+             title = "Default demographics"
 -            summary = "Demographics to include in popular, latest, and search " +
--                "results. The Demographic filter in search overrides this."
--            entries = Filters.getDemographics().map { it.first }.toTypedArray()
--            entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
--            setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
--        }.let(screen::addPreference)
--
--        MultiSelectListPreference(screen.context).apply {
--            key = PREF_BLOCKED_GENRES
--            title = "Blocked genres"
--            summary = "Genres always excluded from results. The search filter " +
--                "can still include a blocked genre as a one-off override."
--            entries = Filters.getGenres().map { it.first }.toTypedArray()
--            entryValues = Filters.getGenres().map { it.second }.toTypedArray()
--            setDefaultValue(emptySet<String>())
--        }.let(screen::addPreference)
-+        if (!isComicK) {
-+            MultiSelectListPreference(screen.context).apply {
-+                key = PREF_DEFAULT_TYPES
-+                title = "Default types"
-+                summary = "Types to include in popular, latest, and search results. " +
-+                    "The Type filter in search overrides this."
-+                entries = Filters.getTypes().map { it.first }.toTypedArray()
-+                entryValues = Filters.getTypes().map { it.second }.toTypedArray()
-+                setDefaultValue(Filters.getTypes().map { it.second }.toSet())
-+            }.let(screen::addPreference)
-+
-+            MultiSelectListPreference(screen.context).apply {
-+                key = PREF_DEFAULT_DEMOGRAPHICS
-+                title = "Default demographics"
-+                summary = "Unticked demographics are hidden from popular, latest, and search " +
-+                    "results. The Demographic filter in search overrides this."
-+                entries = Filters.getDemographics().map { it.first }.toTypedArray()
-+                entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
-+                setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
-+            }.let(screen::addPreference)
-+
-+            MultiSelectListPreference(screen.context).apply {
-+                key = PREF_BLOCKED_GENRES
-+                title = "Blocked genres"
-+                summary = "Genres always excluded from results. The search filter " +
-+                    "can still include a blocked genre as a one-off override."
-+                entries = Filters.getGenres().map { it.first }.toTypedArray()
-+                entryValues = Filters.getGenres().map { it.second }.toTypedArray()
-+                setDefaultValue(emptySet<String>())
-+            }.let(screen::addPreference)
-+        }
- 
-         SwitchPreferenceCompat(screen.context).apply {
-             key = DEDUPLICATE_CHAPTERS
-@@ -878,6 +993,8 @@ abstract class Comix :
-             setDefaultValue("")
-         }.let(screen::addPreference)
- 
-+        if (isComicK) return
-+
-         SwitchPreferenceCompat(screen.context).apply {
-             key = ALTERNATIVE_NAMES_IN_DESCRIPTION
-             title = "Show Alternative Names in Description"
-@@ -897,7 +1014,7 @@ abstract class Comix :
-             title = "Show tags in genre chips"
-             summary = "Include the site's narrative tag list (e.g. Demons, " +
-                 "Vampires, Time Travel) alongside the curated genres in the " +
--                "manga details. Off by default — the curated set matches what " +
-+                "manga details. Off by default â€” the curated set matches what " +
-                 "the site itself shows on the page."
-             setDefaultValue(false)
-         }.let(screen::addPreference)
-@@ -941,7 +1058,7 @@ abstract class Comix :
++            summary = "Unticked demographics are hidden from popular, latest, and search " +
+                 "results. The Demographic filter in search overrides this."
+             entries = Filters.getDemographics().map { it.first }.toTypedArray()
+             entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
+@@ -941,7 +1001,7 @@ abstract class Comix :
  
      private fun SharedPreferences.defaultDemographics(): Set<String> {
          val all = Filters.getDemographics().map { it.second }.toSet()
@@ -1690,7 +3763,7 @@ index b9bc9c66..bf1c643e 100644
      }
  
      private fun SharedPreferences.blockedGenres(): Set<String> = getStringSet(PREF_BLOCKED_GENRES, emptySet()) ?: emptySet()
-@@ -976,10 +1093,14 @@ abstract class Comix :
+@@ -976,10 +1036,14 @@ abstract class Comix :
  
          private const val DEFAULT_CONTENT_RATING = "suggestive"
          private const val WEBVIEW_TIMEOUT_SECONDS = 120L
@@ -1707,7 +3780,7 @@ index b9bc9c66..bf1c643e 100644
          private const val OFFICIAL_GROUP_ID = 10702
          private const val TAG_ID_CACHE_SIZE = 50
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
-index 2e3126a7..2606ae5b 100644
+index 2e3126a7..5e24688d 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 @@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
@@ -1729,7 +3802,7 @@ index 2e3126a7..2606ae5b 100644
  
  @Serializable
  class Term(
-@@ -28,20 +25,26 @@ class Term(
+@@ -28,11 +25,17 @@ class Term(
  
  @Serializable
  class TagSearchResponse(
@@ -1750,32 +3823,7 @@ index 2e3126a7..2606ae5b 100644
  
  @Serializable
  class Manga(
-     val hid: String,
--    private val title: String,
--    private val altTitles: List<String> = emptyList(),
-+    internal val title: String,
-+    internal val altTitles: List<String> = emptyList(),
-     @SerialName("alt_titles") private val altTitlesOld: List<String> = emptyList(),
-     private val synopsis: String? = null,
--    private val type: String = "",
-+    internal val type: String = "",
-     private val poster: Poster? = null,
-     private val status: String = "",
-     private val contentRating: String = "safe",
-@@ -60,9 +63,10 @@ class Manga(
-     private val ratedCount: Long = 0L,
-     private val followsTotal: Long = 0L,
-     private val rank: Int = 0,
--    private val year: Int? = null,
-+    internal val year: Int? = null,
-     private val originalLanguage: String? = null,
--    private val links: Map<String, String?>? = null,
-+    internal val links: Map<String, String?>? = null,
-+    internal val hasChapters: Boolean? = null,
-     private val url: String? = null,
-     val chapterUpdatedAtFormatted: String? = null,
- ) {
-@@ -72,10 +76,13 @@ class Manga(
+@@ -72,10 +75,13 @@ class Manga(
          private val medium: String? = null,
          private val large: String? = null,
      ) {
@@ -1793,7 +3841,7 @@ index 2e3126a7..2606ae5b 100644
          }
      }
  
-@@ -101,6 +108,7 @@ class Manga(
+@@ -101,6 +107,7 @@ class Manga(
          }
  
      fun toSManga(
@@ -1801,7 +3849,7 @@ index 2e3126a7..2606ae5b 100644
          posterQuality: String?,
          altTitlesInDesc: Boolean = false,
          scorePosition: String,
-@@ -163,15 +171,15 @@ class Manga(
+@@ -163,15 +170,15 @@ class Manga(
              "discontinued" -> SManga.CANCELLED
              else -> SManga.UNKNOWN
          }
@@ -1820,7 +3868,7 @@ index 2e3126a7..2606ae5b 100644
      }
  
      private fun buildExtraInfo(): List<String> = buildList {
-@@ -325,11 +333,23 @@ class ChapterPages(
+@@ -325,11 +332,23 @@ class ChapterPages(
      val items: List<PageDto>,
      private val alt: List<String>? = null,
      private val node: String? = null,
