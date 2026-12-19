@@ -657,7 +657,7 @@ index c9cbd865..05268fef 100644
  
      const start = () => read().catch((e) => {
 diff --git a/src/en/comix/build.gradle.kts b/src/en/comix/build.gradle.kts
-index 523b26a1..ea610a43 100644
+index 523b26a1..02a13fd1 100644
 --- a/src/en/comix/build.gradle.kts
 +++ b/src/en/comix/build.gradle.kts
 @@ -6,7 +6,7 @@ plugins {
@@ -665,15 +665,26 @@ index 523b26a1..ea610a43 100644
  keiyoushi {
      name = "Comix"
 -    versionCode = 54
-+    versionCode = 71
++    versionCode = 72
      contentWarning = ContentWarning.MIXED
      libVersion = "1.6"
  
-@@ -14,13 +14,15 @@ keiyoushi {
+@@ -14,13 +14,26 @@ keiyoushi {
          lang = "en"
          baseUrl {
              mirrors(
 -                "https://comix.to",
++                "https://comix.li",
++                "https://comix.ws",
++            )
++        }
++    }
++
++    source {
++        name = "ComicK (via COMIX)"
++        lang = "en"
++        baseUrl {
++            mirrors(
 +                "https://comix.li",
                  "https://comix.ws",
              )
@@ -708,11 +719,235 @@ index 00000000..3f1d204a
 +    .filter { CHAPTER_LIST_DEDUPLICATED_MEMO in it.memo }
 +    .maxByOrNull { it.chapter_number }
 +    ?.memo
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt
+new file mode 100644
+index 00000000..ee29205b
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ComicKCatalog.kt
+@@ -0,0 +1,210 @@
++package eu.kanade.tachiyomi.extension.en.comix
++
++import eu.kanade.tachiyomi.source.model.MangasPage
++import eu.kanade.tachiyomi.source.model.SChapter
++import eu.kanade.tachiyomi.source.model.SManga
++import eu.kanade.tachiyomi.source.model.SMangaUpdate
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.put
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++
++private const val SLUG = "comicKSlug"
++private const val READER = "comicKComixId"
++private const val PAGE_SIZE = 25
++private val readerId = Regex("[a-z0-9]+")
++private val ratings = listOf("safe", "suggestive", "erotica", "pornographic")
++
++internal class ComicKCatalog(
++    maxRating: String,
++    private val request: suspend (HttpUrl) -> List<ComicKTitle>,
++    private val searchReader: suspend (String) -> List<Manga>,
++    private val readChapters: suspend (SManga, List<SChapter>) -> List<SChapter>,
++) {
++    private val allowed = when (maxRating) {
++        "", "pornographic" -> ratings
++        else -> ratings.take((ratings.indexOf(maxRating) + 1).coerceAtLeast(1))
++    }
++
++    private suspend fun search(query: String, page: Int = 1, latest: Boolean = false): List<ComicKTitle> {
++        val url = "https://api.comick.dev/v1.0/search".toHttpUrl().newBuilder().apply {
++            addQueryParameter("media_type", "manga")
++            addQueryParameter("limit", PAGE_SIZE.toString())
++            addQueryParameter("page", page.toString())
++            if (query.isNotEmpty()) {
++                addQueryParameter("q", query)
++            } else {
++                addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
++            }
++            allowed.forEach { addQueryParameter("content_rating", it) }
++        }.build()
++        return request(url)
++    }
++
++    suspend fun browse(page: Int, query: String = "", latest: Boolean = false): MangasPage {
++        if (query.isNotEmpty() && page > 1) return MangasPage(emptyList(), false)
++        val rows = search(query, page, latest)
++        val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
++        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && rows.size >= PAGE_SIZE)
++    }
++
++    suspend fun byUrl(url: HttpUrl): SManga? {
++        if (url.host != "comick.dev" || url.pathSegments.firstOrNull() != "comic") return null
++        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
++        return search(slug).singleOrNull { it.isManga && it.slug == slug && it.contentRating in allowed }?.toManga()
++    }
++
++    private suspend fun lookup(manga: SManga): ComicKTitle {
++        val hid = manga.url.removePrefix("/comic/")
++        val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content
++        for (term in listOfNotNull(manga.title, slug).distinct().filter(String::isNotBlank)) {
++            search(term).firstOrNull { it.isManga && it.hid == hid && it.contentRating in allowed }?.let { return it }
++        }
++        throw Exception("ComicK could not find this title. Check the content rating setting or refresh the series.")
++    }
++
++    private suspend fun match(title: ComicKTitle): String {
++        for (name in title.searchNames.take(2)) {
++            title.match(searchReader(name))?.let { return it }
++        }
++        throw Exception("No matching COMIX chapters found for " + title.displayTitle + ". Try Global Search.")
++    }
++
++    suspend fun update(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean): SMangaUpdate {
++        val savedId = (manga.memo[READER] as? JsonPrimitive)?.content?.takeIf { readerId.matches(it) }
++        // The app can replace the manga memo with a fresh search result. Existing chapters
++        // still identify the reader, so library updates need no second title search.
++        val chapterIds = chapters.mapNotNull {
++            it.url.takeIf { path -> path.startsWith("title/") }?.substringAfter("title/")
++                ?.substringBefore('/')?.substringBefore('-')?.takeIf(readerId::matches)
++        }.toSet()
++        if (chapterIds.size > 1 || (savedId != null && chapterIds.isNotEmpty() && savedId !in chapterIds)) {
++            throw Exception("Saved chapters belong to different COMIX titles. Check this series before refreshing.")
++        }
++        val existing = savedId ?: chapterIds.singleOrNull()
++        val entry = if (fetchDetails || existing == null) lookup(manga) else null
++        val id = existing ?: if (fetchChapters) match(checkNotNull(entry)) else null
++        val result = if (fetchChapters) {
++            val reader = SManga.create().apply { url = "/" + checkNotNull(id) }
++            readChapters(reader, chapters)
++        } else {
++            chapters
++        }
++        val updated = if (fetchDetails) checkNotNull(entry).toManga() else manga
++        if (id != null && (savedId != id || fetchDetails)) {
++            updated.memo = buildJsonObject {
++                updated.memo.forEach { (key, value) -> put(key, value) }
++                put(READER, id)
++            }
++        }
++        return SMangaUpdate(updated, result)
++    }
++
++    companion object {
++        fun webUrl(manga: SManga): String {
++            val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content ?: manga.url.substringAfterLast('/')
++            return "https://comick.dev/comic".toHttpUrl().newBuilder().addPathSegment(slug).build().toString()
++        }
++    }
++}
++
++@Serializable
++internal class ComicKTitle(
++    val hid: String,
++    val slug: String,
++    private val title: String,
++    @SerialName("media_type") private val mediaType: String? = null,
++    @SerialName("content_rating") val contentRating: String? = null,
++    @SerialName("last_chapter") private val lastChapter: JsonPrimitive? = null,
++    @SerialName("external_ids") private val externalIds: Map<String, String?>? = null,
++    @SerialName("md_titles") private val titles: List<Alias>? = null,
++    @SerialName("md_covers") private val covers: List<Cover>? = null,
++    private val desc: String? = null,
++    private val country: String? = null,
++    private val year: Int? = null,
++    private val status: Int? = null,
++) {
++    @Serializable
++    class Alias(val title: String, val lang: String? = null, @SerialName("is_default") val preferred: Boolean = false)
++
++    @Serializable
++    class Cover(val b2key: String? = null)
++
++    val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
++
++    val displayTitle: String
++        get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
++            ?: titles?.firstOrNull { it.lang == "en" }?.title ?: title
++
++    val searchNames: List<String>
++        get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
++            .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
++
++    private val format: String?
++        get() = when (country) {
++            "kr" -> "manhwa"
++            "jp" -> "manga"
++            "cn", "tw" -> "manhua"
++            else -> null
++        }
++
++    fun toManga() = SManga.create().apply {
++        url = "/comic/" + hid
++        title = displayTitle
++        memo = buildJsonObject { put(SLUG, slug) }
++        thumbnail_url = covers?.firstOrNull()?.b2key?.takeIf { it.isNotBlank() }?.let {
++            "https://meo.comick.pictures".toHttpUrl().newBuilder().addPathSegment(it).build().toString()
++        }
++        status = when (this@ComicKTitle.status) {
++            1 -> SManga.ONGOING
++            2 -> SManga.COMPLETED
++            3 -> SManga.ON_HIATUS
++            4 -> SManga.CANCELLED
++            else -> SManga.UNKNOWN
++        }
++        genre = format?.replaceFirstChar { it.uppercase() }
++        description = buildString {
++            lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
++                append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
++            }
++            append("Readable chapters come from COMIX.")
++            desc?.takeIf(String::isNotBlank)?.let { append("\n\n").append(it) }
++        }
++    }
++
++    fun match(candidates: List<Manga>): String? {
++        val strong = mutableSetOf<String>()
++        val byName = mutableSetOf<String>()
++        val names = searchNames.map { it.normalizedTitle() }.filter(String::isNotEmpty).toSet()
++        for (candidate in candidates) {
++            if (!readerId.matches(candidate.hid) || candidate.hasChapters == false) continue
++            val shared = candidate.links.orEmpty().mapNotNull { (key, link) ->
++                val external = trackerKeys[key]?.let { externalIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                val path = link?.toHttpUrlOrNull()?.pathSegments ?: return@mapNotNull null
++                val actual = path.getOrNull(if (key == "mb") 0 else 1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
++                external == actual
++            }
++            if (shared.isNotEmpty()) {
++                if (shared.all { it }) strong.add(candidate.hid)
++                continue
++            }
++            if (year == null || year != candidate.year || format != candidate.type) continue
++            if ((listOf(candidate.title) + candidate.altTitles).any { it.normalizedTitle() in names }) {
++                byName.add(candidate.hid)
++            }
++        }
++        if (strong.size > 1 || (strong.isEmpty() && byName.size > 1)) {
++            throw Exception("Multiple COMIX series match " + displayTitle + ". Use Global Search to choose one.")
++        }
++        return strong.singleOrNull() ?: byName.singleOrNull()
++    }
++
++    companion object {
++        private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
++        private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
++    }
++}
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-index b9bc9c66..eacbdec7 100644
+index b9bc9c66..bf1c643e 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-@@ -23,7 +23,6 @@ import keiyoushi.utils.booleanOrNull
+@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
+ import eu.kanade.tachiyomi.source.model.SManga
+ import eu.kanade.tachiyomi.source.model.SMangaUpdate
+ import keiyoushi.annotation.Source
++import keiyoushi.network.get
+ import keiyoushi.network.rateLimit
+ import keiyoushi.source.KeiSource
+ import keiyoushi.utils.NativeWebViewApi
+@@ -23,7 +24,6 @@ import keiyoushi.utils.booleanOrNull
  import keiyoushi.utils.firstInstanceOrNull
  import keiyoushi.utils.getPreferencesLazy
  import keiyoushi.utils.int
@@ -720,8 +955,63 @@ index b9bc9c66..eacbdec7 100644
  import keiyoushi.utils.parseAs
  import keiyoushi.utils.runWebView
  import keiyoushi.utils.string
-@@ -173,7 +172,7 @@ abstract class Comix :
+@@ -55,6 +55,31 @@ abstract class Comix :
+     ConfigurableSource {
+ 
+     private val preferences: SharedPreferences by getPreferencesLazy()
++    private val isComicK get() = name == "ComicK (via COMIX)"
++
++    private fun catalog() = ComicKCatalog(
++        maxRating = preferences.contentRating(),
++        request = { url ->
++            val catalogHeaders = headers.newBuilder()
++                .set("Origin", "https://comick.dev")
++                .set("Referer", "https://comick.dev/")
++                .set("Accept", "application/json")
++                .build()
++            client.get(url, catalogHeaders).parseAs<List<ComicKTitle>>()
++        },
++        searchReader = { title ->
++            val url = baseUrl.toHttpUrl().newBuilder()
++                .addPathSegment("browse")
++                .addQueryParameter("q", title)
++                .addQueryParameter("sort", "relevance:desc")
++                .addQueryParameter("page", "1")
++                .build()
++            browseResults(url).result.items
++        },
++        readChapters = { reader, chapters ->
++            fetchComixUpdate(reader, chapters, fetchDetails = false, fetchChapters = true).chapters
++        },
++    )
+ 
+     private val tagIdCache = object : LinkedHashMap<String, List<String>>(
+         TAG_ID_CACHE_SIZE,
+@@ -68,7 +93,9 @@ abstract class Comix :
+         .addInterceptor(::altHostFallback)
+         .addInterceptor { chain ->
+             val request = chain.request()
+-            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost) {
++            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
++                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures"
++            ) {
+                 return@addInterceptor chain.proceed(request)
+             }
+ 
+@@ -89,7 +116,7 @@ abstract class Comix :
+             }
+             response
+         }
+-        .rateLimit(2) { it.host == baseUrlHost }
++        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
+         .rateLimit(5)
+ 
+     private val baseUrlHost get() = baseUrl.toHttpUrl().host
+@@ -171,9 +198,10 @@ abstract class Comix :
+     override fun Headers.Builder.configureHeaders() = add("Accept", "*/*")
+ 
      override suspend fun getPopularManga(page: Int): MangasPage {
++        if (isComicK) return catalog().browse(page)
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
 -            addQueryParameter("order[score]", "desc")
@@ -729,7 +1019,7 @@ index b9bc9c66..eacbdec7 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -181,35 +180,10 @@ abstract class Comix :
+@@ -181,35 +209,15 @@ abstract class Comix :
      }
  
      private suspend fun getMangaListFromBrowse(url: HttpUrl): MangasPage {
@@ -743,8 +1033,7 @@ index b9bc9c66..eacbdec7 100644
 -        val expectedKeyword = JSONObject.quote(
 -            url.queryParameter("q") ?: url.queryParameter("keyword").orEmpty(),
 -        )
-+        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
-         val searchResponse = runInWebView(
+-        val searchResponse = runInWebView(
 -            url = url.toString(),
 -            pageScript = { _, _, _ ->
 -                """
@@ -763,12 +1052,19 @@ index b9bc9c66..eacbdec7 100644
 -                })();
 -                """.trimIndent()
 -            },
++        val results = browseResults(url).result
++        return MangasPage(results.items.map { it.toBasicSManga(baseUrl, preferences.posterQuality()) }, results.hasNextPage())
++    }
++
++    private suspend fun browseResults(url: HttpUrl): SearchResponse {
++        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
++        return runInWebView(
 +            url = url.joinBrowseParameters().toString(),
 +            operation = "browse results",
              buildScript = { passPayloadName ->
                  """
                      (function () {
-@@ -255,8 +229,9 @@ abstract class Comix :
+@@ -255,8 +263,9 @@ abstract class Comix :
                          const shouldCaptureUrl = rawUrl => {
                              try {
                                  const url = new URL(rawUrl || '', window.location.origin);
@@ -779,7 +1075,7 @@ index b9bc9c66..eacbdec7 100644
                                  return url.searchParams.get('keyword') === expectedKeyword;
                              } catch (e) {
                                  return false;
-@@ -269,7 +244,7 @@ abstract class Comix :
+@@ -269,7 +278,7 @@ abstract class Comix :
                                  return originalFetch.apply(this, arguments).then(response => {
                                      try {
                                          const url = response && response.url || '';
@@ -788,7 +1084,7 @@ index b9bc9c66..eacbdec7 100644
                                              response.clone().text().then(captureText).catch(() => {});
                                          }
                                      } catch (e) {}
-@@ -287,7 +262,16 @@ abstract class Comix :
+@@ -287,7 +296,16 @@ abstract class Comix :
                          XMLHttpRequest.prototype.send = function () {
                              this.addEventListener('load', function () {
                                  try {
@@ -806,17 +1102,19 @@ index b9bc9c66..eacbdec7 100644
                                          captureText(this.responseText);
                                      }
                                  } catch (e) {}
-@@ -311,7 +295,7 @@ abstract class Comix :
+@@ -309,17 +327,13 @@ abstract class Comix :
+                 """.trimIndent()
+             },
          ).parseAs<SearchResponse>()
- 
-         val mangaList = searchResponse.result.items.map {
+-
+-        val mangaList = searchResponse.result.items.map {
 -            it.toBasicSManga(preferences.posterQuality())
-+            it.toBasicSManga(baseUrl, preferences.posterQuality())
-         }
-         return MangasPage(mangaList, searchResponse.result.hasNextPage())
+-        }
+-        return MangasPage(mangaList, searchResponse.result.hasNextPage())
      }
-@@ -319,7 +303,7 @@ abstract class Comix :
+ 
      override suspend fun getLatestUpdates(page: Int): MangasPage {
++        if (isComicK) return catalog().browse(page, latest = true)
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
 -            addQueryParameter("order[chapter_updated_at]", "desc")
@@ -824,15 +1122,16 @@ index b9bc9c66..eacbdec7 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -327,6 +311,7 @@ abstract class Comix :
+@@ -327,6 +341,8 @@ abstract class Comix :
      }
  
      override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
 +        val keyword = query.trim()
++        if (isComicK) return catalog().browse(page, keyword)
          val authorIds = filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state
              ?.let { resolveTagIdsForNames("author", it) }
              .orEmpty()
-@@ -341,23 +326,24 @@ abstract class Comix :
+@@ -341,23 +357,24 @@ abstract class Comix :
          val url = baseUrl.toHttpUrl().newBuilder()
              .addPathSegment("browse")
              .apply {
@@ -865,16 +1164,17 @@ index b9bc9c66..eacbdec7 100644
  
                  addQueryParameter("page", page.toString())
              }.build()
-@@ -366,7 +352,7 @@ abstract class Comix :
+@@ -366,7 +383,8 @@ abstract class Comix :
      }
  
      override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
 -        if (url.host.removePrefix("www.") != baseUrl.toHttpUrl().host.removePrefix("www.")) return null
++        if (isComicK) return catalog().byUrl(url)
 +        if (!isComixHost(url.host, baseUrlHost)) return null
          if (url.pathSegments.size < 2 || url.pathSegments[0] != "title") return null
  
          val mangaSlug = url.pathSegments[1]
-@@ -404,12 +390,12 @@ abstract class Comix :
+@@ -404,12 +422,12 @@ abstract class Comix :
          val cacheKey = "$type\u0000${name.lowercase()}"
          synchronized(tagIdCache) { tagIdCache[cacheKey] }?.let { return it }
  
@@ -889,7 +1189,25 @@ index b9bc9c66..eacbdec7 100644
          synchronized(tagIdCache) { tagIdCache[cacheKey] = ids }
          return ids
      }
-@@ -430,24 +416,22 @@ abstract class Comix :
+@@ -419,6 +437,17 @@ abstract class Comix :
+         chapters: List<SChapter>,
+         fetchDetails: Boolean,
+         fetchChapters: Boolean,
++    ): SMangaUpdate = if (isComicK) {
++        catalog().update(manga, chapters, fetchDetails, fetchChapters)
++    } else {
++        fetchComixUpdate(manga, chapters, fetchDetails, fetchChapters)
++    }
++
++    private suspend fun fetchComixUpdate(
++        manga: SManga,
++        chapters: List<SChapter>,
++        fetchDetails: Boolean,
++        fetchChapters: Boolean,
+     ): SMangaUpdate {
+         var cachedQueries: JsonObject? = null
+         suspend fun getQueries(): JsonObject {
+@@ -430,24 +459,22 @@ abstract class Comix :
          val scanlatorBlacklist = preferences.scanlatorBlacklist()
          val blacklistSignature = scanlatorBlacklist.sorted().joinToString(",")
          // List settings live on the newest chapter; browse and search results replace a non-library entry's memo
@@ -923,7 +1241,7 @@ index b9bc9c66..eacbdec7 100644
              // Site dates are relative ("2w ago"), so keep the date a chapter was first stored with
              val knownDates = chapters.mapNotNull { chapter ->
                  chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
-@@ -455,19 +439,19 @@ abstract class Comix :
+@@ -455,19 +482,19 @@ abstract class Comix :
              val mangaSlug = manga.url.removePrefix("/")
              val fetchStartedAt = System.currentTimeMillis()
              val chapterList = getWebViewChapterList(manga, knownIds)
@@ -948,7 +1266,7 @@ index b9bc9c66..eacbdec7 100644
              selectChapters(candidates, deduplicateChapters, scanlatorBlacklist).also { selected ->
                  selected.firstOrNull()?.apply {
                      memo = buildJsonObject {
-@@ -475,7 +459,8 @@ abstract class Comix :
+@@ -475,7 +502,8 @@ abstract class Comix :
                          put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
                          put(CHAPTER_LIST_BLACKLIST_MEMO, blacklistSignature)
                          put(CHAPTER_LIST_COMPLETE_MEMO, chapterList.complete)
@@ -958,7 +1276,7 @@ index b9bc9c66..eacbdec7 100644
                      }
                  }
              }
-@@ -484,7 +469,6 @@ abstract class Comix :
+@@ -484,7 +512,6 @@ abstract class Comix :
          }
          val walked = walkedQueries
          val detail = when {
@@ -966,7 +1284,7 @@ index b9bc9c66..eacbdec7 100644
              !fetchDetails -> null
              walked != null -> walked.mangaDetail()
              else -> getQueries().mangaDetail()
-@@ -503,9 +487,12 @@ abstract class Comix :
+@@ -503,9 +530,12 @@ abstract class Comix :
      private suspend fun navigateForQueries(url: String): JsonObject {
          val payload = runInWebView(
              url = url,
@@ -979,7 +1297,7 @@ index b9bc9c66..eacbdec7 100644
                      const raw = document.querySelector('script#initial-data')?.textContent;
                      if (raw) window.$passPayloadName(raw);
                  })();
-@@ -533,6 +520,7 @@ abstract class Comix :
+@@ -533,6 +563,7 @@ abstract class Comix :
      }
  
      private fun parseMangaDetails(detail: Manga): SManga = detail.toSManga(
@@ -987,7 +1305,23 @@ index b9bc9c66..eacbdec7 100644
          preferences.posterQuality(),
          preferences.alternativeNamesInDescription(),
          preferences.scorePosition(),
-@@ -552,7 +540,7 @@ abstract class Comix :
+@@ -540,9 +571,13 @@ abstract class Comix :
+         preferences.showTagsInGenres(),
+     )
+ 
+-    override fun getMangaUrl(manga: SManga): String = "$baseUrl/title${manga.url}"
++    override fun getMangaUrl(manga: SManga): String = if (isComicK && manga.url.startsWith("/comic/")) {
++        ComicKCatalog.webUrl(manga)
++    } else {
++        "$baseUrl/title${manga.url}"
++    }
+ 
+-    override val supportsRelatedMangas = true
++    override val supportsRelatedMangas get() = !isComicK
+ 
+     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+         val url = getMangaUrl(manga)
+@@ -552,7 +587,7 @@ abstract class Comix :
              ?: return emptyList()
  
          return related.parseAs<SearchResponse.Items>().items.map {
@@ -996,7 +1330,7 @@ index b9bc9c66..eacbdec7 100644
          }
      }
  
-@@ -570,14 +558,50 @@ abstract class Comix :
+@@ -570,14 +605,50 @@ abstract class Comix :
          knownIds: List<Int>,
      ): ChapterList {
          val mangaId = manga.url.removePrefix("/").substringBefore('-')
@@ -1049,7 +1383,7 @@ index b9bc9c66..eacbdec7 100644
      private fun selectChapters(
          allChapters: List<SChapter>,
          shouldDeduplicate: Boolean,
-@@ -653,11 +677,29 @@ abstract class Comix :
+@@ -653,11 +724,29 @@ abstract class Comix :
  
      override suspend fun getPageList(chapter: SChapter): List<Page> {
          val chapterId = chapter.chapterId() ?: throw Exception("Could not find the chapter id")
@@ -1083,7 +1417,13 @@ index b9bc9c66..eacbdec7 100644
      }
  
      private fun buildPages(pages: ChapterPages): List<Page> {
-@@ -682,15 +724,17 @@ abstract class Comix :
+@@ -677,20 +766,22 @@ abstract class Comix :
+         }
+     }
+ 
+-    override fun getFilterList(data: JsonElement?) = sourceFilters().getFilterList()
++    override fun getFilterList(data: JsonElement?) = if (isComicK) FilterList() else sourceFilters().getFilterList()
+ 
      @OptIn(NativeWebViewApi::class)
      private suspend fun runInWebView(
          url: String,
@@ -1105,7 +1445,7 @@ index b9bc9c66..eacbdec7 100644
          return runWebView(timeout = Duration.INFINITE) {
              userAgent = headers["User-Agent"].orEmpty()
              blockImages = true
-@@ -701,7 +745,7 @@ abstract class Comix :
+@@ -701,7 +792,7 @@ abstract class Comix :
                      ?: return@interceptRequest emptyResponse
                  if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
                  // The solver's own request for this path reads the site's page
@@ -1114,7 +1454,7 @@ index b9bc9c66..eacbdec7 100644
                  if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad) {
                      if (!preferences.solveCaptchas()) {
                          reject(Exception("Open in WebView to solve the captcha, or turn on \"Solve captchas\" in extension settings"))
-@@ -711,13 +755,15 @@ abstract class Comix :
+@@ -711,13 +802,15 @@ abstract class Comix :
                      return@interceptRequest WebResourceResponse("text/html", "utf-8", page.byteInputStream())
                  }
                  val isData = isDataRequest?.invoke(requestUrl) == true
@@ -1131,7 +1471,7 @@ index b9bc9c66..eacbdec7 100644
                      requestUrl.host == "comix.to" ||
                      requestUrl.host.endsWith(".comix.to") ||
                      requestUrl.host == "comix.ws" ||
-@@ -728,15 +774,16 @@ abstract class Comix :
+@@ -728,15 +821,16 @@ abstract class Comix :
  
              jsBridge(bridgeName) { resolve(it) }
              jsBridge(errorBridgeName) { reject(Exception(it)) }
@@ -1155,7 +1495,7 @@ index b9bc9c66..eacbdec7 100644
              // Refuse the site's first-tap ad window
              withNativeWebView { it.settings.setSupportMultipleWindows(true) }
  
-@@ -747,12 +794,7 @@ abstract class Comix :
+@@ -747,12 +841,7 @@ abstract class Comix :
              }
              poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
                  if (System.nanoTime() >= timeoutDeadline.get()) {
@@ -1169,7 +1509,7 @@ index b9bc9c66..eacbdec7 100644
                  } else if (captureScript != null) {
                      evaluateJs(captureScript)
                  }
-@@ -760,6 +802,7 @@ abstract class Comix :
+@@ -760,6 +849,7 @@ abstract class Comix :
  
              // The site's current build flags foreign inline head scripts, so inject with no element left behind
              val startFlagName = "window.${randomName()}"
@@ -1177,7 +1517,7 @@ index b9bc9c66..eacbdec7 100644
              val bootstrapScript = """
                  (() => {
                  if (window.top !== window || $startFlagName) return;
-@@ -768,21 +811,38 @@ abstract class Comix :
+@@ -768,21 +858,38 @@ abstract class Comix :
                  try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                  window.$passPayloadName = payload => window.$bridgeName.post(payload);
                  window.$rejectName = message => window.$errorBridgeName.post(message);
@@ -1219,16 +1559,129 @@ index b9bc9c66..eacbdec7 100644
      private fun HttpUrl.isChapterPagesRequest(): Boolean = pathSegments.size == 4 &&
          pathSegments[0] == "api" &&
          pathSegments[1] == "v1" &&
-@@ -844,7 +904,7 @@ abstract class Comix :
-         MultiSelectListPreference(screen.context).apply {
-             key = PREF_DEFAULT_DEMOGRAPHICS
-             title = "Default demographics"
+@@ -811,55 +918,63 @@ abstract class Comix :
+             setDefaultValue(true)
+         }.let(screen::addPreference)
+ 
+-        ListPreference(screen.context).apply {
+-            key = PREF_POSTER_QUALITY
+-            title = "Thumbnail Quality"
+-            summary = "Change the quality of the thumbnail. Current: %s."
+-            entryValues = arrayOf("small", "medium", "large")
+-            entries = arrayOf("Small", "Medium", "Large")
+-            setDefaultValue("large")
+-        }.let(screen::addPreference)
++        if (!isComicK) {
++            ListPreference(screen.context).apply {
++                key = PREF_POSTER_QUALITY
++                title = "Thumbnail Quality"
++                summary = "Change the quality of the thumbnail. Current: %s."
++                entryValues = arrayOf("small", "medium", "large")
++                entries = arrayOf("Small", "Medium", "Large")
++                setDefaultValue("large")
++            }.let(screen::addPreference)
++        }
+ 
+         ListPreference(screen.context).apply {
+             key = PREF_CONTENT_RATING
+             title = "Content rating"
+-            summary = "Maximum content rating shown in popular, latest, and search " +
+-                "results. The Content rating filter in search overrides this. " +
+-                "Current: %s."
++            summary = if (isComicK) {
++                "Maximum content rating for ComicK results. Current setting is %s."
++            } else {
++                "Maximum content rating shown in popular, latest, and search " +
++                    "results. The Content rating filter in search overrides this. " +
++                    "Current: %s."
++            }
+             entries = arrayOf("Show all", "Safe only", "Up to Suggestive", "Up to Erotica", "Up to Pornographic")
+             entryValues = arrayOf("", "safe", "suggestive", "erotica", "pornographic")
+             setDefaultValue(DEFAULT_CONTENT_RATING)
+         }.let(screen::addPreference)
+ 
+-        MultiSelectListPreference(screen.context).apply {
+-            key = PREF_DEFAULT_TYPES
+-            title = "Default types"
+-            summary = "Types to include in popular, latest, and search results. " +
+-                "The Type filter in search overrides this."
+-            entries = Filters.getTypes().map { it.first }.toTypedArray()
+-            entryValues = Filters.getTypes().map { it.second }.toTypedArray()
+-            setDefaultValue(Filters.getTypes().map { it.second }.toSet())
+-        }.let(screen::addPreference)
+-
+-        MultiSelectListPreference(screen.context).apply {
+-            key = PREF_DEFAULT_DEMOGRAPHICS
+-            title = "Default demographics"
 -            summary = "Demographics to include in popular, latest, and search " +
-+            summary = "Unticked demographics are hidden from popular, latest, and search " +
-                 "results. The Demographic filter in search overrides this."
-             entries = Filters.getDemographics().map { it.first }.toTypedArray()
-             entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
-@@ -941,7 +1001,7 @@ abstract class Comix :
+-                "results. The Demographic filter in search overrides this."
+-            entries = Filters.getDemographics().map { it.first }.toTypedArray()
+-            entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
+-            setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
+-        }.let(screen::addPreference)
+-
+-        MultiSelectListPreference(screen.context).apply {
+-            key = PREF_BLOCKED_GENRES
+-            title = "Blocked genres"
+-            summary = "Genres always excluded from results. The search filter " +
+-                "can still include a blocked genre as a one-off override."
+-            entries = Filters.getGenres().map { it.first }.toTypedArray()
+-            entryValues = Filters.getGenres().map { it.second }.toTypedArray()
+-            setDefaultValue(emptySet<String>())
+-        }.let(screen::addPreference)
++        if (!isComicK) {
++            MultiSelectListPreference(screen.context).apply {
++                key = PREF_DEFAULT_TYPES
++                title = "Default types"
++                summary = "Types to include in popular, latest, and search results. " +
++                    "The Type filter in search overrides this."
++                entries = Filters.getTypes().map { it.first }.toTypedArray()
++                entryValues = Filters.getTypes().map { it.second }.toTypedArray()
++                setDefaultValue(Filters.getTypes().map { it.second }.toSet())
++            }.let(screen::addPreference)
++
++            MultiSelectListPreference(screen.context).apply {
++                key = PREF_DEFAULT_DEMOGRAPHICS
++                title = "Default demographics"
++                summary = "Unticked demographics are hidden from popular, latest, and search " +
++                    "results. The Demographic filter in search overrides this."
++                entries = Filters.getDemographics().map { it.first }.toTypedArray()
++                entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
++                setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
++            }.let(screen::addPreference)
++
++            MultiSelectListPreference(screen.context).apply {
++                key = PREF_BLOCKED_GENRES
++                title = "Blocked genres"
++                summary = "Genres always excluded from results. The search filter " +
++                    "can still include a blocked genre as a one-off override."
++                entries = Filters.getGenres().map { it.first }.toTypedArray()
++                entryValues = Filters.getGenres().map { it.second }.toTypedArray()
++                setDefaultValue(emptySet<String>())
++            }.let(screen::addPreference)
++        }
+ 
+         SwitchPreferenceCompat(screen.context).apply {
+             key = DEDUPLICATE_CHAPTERS
+@@ -878,6 +993,8 @@ abstract class Comix :
+             setDefaultValue("")
+         }.let(screen::addPreference)
+ 
++        if (isComicK) return
++
+         SwitchPreferenceCompat(screen.context).apply {
+             key = ALTERNATIVE_NAMES_IN_DESCRIPTION
+             title = "Show Alternative Names in Description"
+@@ -897,7 +1014,7 @@ abstract class Comix :
+             title = "Show tags in genre chips"
+             summary = "Include the site's narrative tag list (e.g. Demons, " +
+                 "Vampires, Time Travel) alongside the curated genres in the " +
+-                "manga details. Off by default — the curated set matches what " +
++                "manga details. Off by default â€” the curated set matches what " +
+                 "the site itself shows on the page."
+             setDefaultValue(false)
+         }.let(screen::addPreference)
+@@ -941,7 +1058,7 @@ abstract class Comix :
  
      private fun SharedPreferences.defaultDemographics(): Set<String> {
          val all = Filters.getDemographics().map { it.second }.toSet()
@@ -1237,7 +1690,7 @@ index b9bc9c66..eacbdec7 100644
      }
  
      private fun SharedPreferences.blockedGenres(): Set<String> = getStringSet(PREF_BLOCKED_GENRES, emptySet()) ?: emptySet()
-@@ -976,10 +1036,14 @@ abstract class Comix :
+@@ -976,10 +1093,14 @@ abstract class Comix :
  
          private const val DEFAULT_CONTENT_RATING = "suggestive"
          private const val WEBVIEW_TIMEOUT_SECONDS = 120L
@@ -1254,7 +1707,7 @@ index b9bc9c66..eacbdec7 100644
          private const val OFFICIAL_GROUP_ID = 10702
          private const val TAG_ID_CACHE_SIZE = 50
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
-index 2e3126a7..5e24688d 100644
+index 2e3126a7..2606ae5b 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 @@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
@@ -1276,7 +1729,7 @@ index 2e3126a7..5e24688d 100644
  
  @Serializable
  class Term(
-@@ -28,11 +25,17 @@ class Term(
+@@ -28,20 +25,26 @@ class Term(
  
  @Serializable
  class TagSearchResponse(
@@ -1297,7 +1750,32 @@ index 2e3126a7..5e24688d 100644
  
  @Serializable
  class Manga(
-@@ -72,10 +75,13 @@ class Manga(
+     val hid: String,
+-    private val title: String,
+-    private val altTitles: List<String> = emptyList(),
++    internal val title: String,
++    internal val altTitles: List<String> = emptyList(),
+     @SerialName("alt_titles") private val altTitlesOld: List<String> = emptyList(),
+     private val synopsis: String? = null,
+-    private val type: String = "",
++    internal val type: String = "",
+     private val poster: Poster? = null,
+     private val status: String = "",
+     private val contentRating: String = "safe",
+@@ -60,9 +63,10 @@ class Manga(
+     private val ratedCount: Long = 0L,
+     private val followsTotal: Long = 0L,
+     private val rank: Int = 0,
+-    private val year: Int? = null,
++    internal val year: Int? = null,
+     private val originalLanguage: String? = null,
+-    private val links: Map<String, String?>? = null,
++    internal val links: Map<String, String?>? = null,
++    internal val hasChapters: Boolean? = null,
+     private val url: String? = null,
+     val chapterUpdatedAtFormatted: String? = null,
+ ) {
+@@ -72,10 +76,13 @@ class Manga(
          private val medium: String? = null,
          private val large: String? = null,
      ) {
@@ -1315,7 +1793,7 @@ index 2e3126a7..5e24688d 100644
          }
      }
  
-@@ -101,6 +107,7 @@ class Manga(
+@@ -101,6 +108,7 @@ class Manga(
          }
  
      fun toSManga(
@@ -1323,7 +1801,7 @@ index 2e3126a7..5e24688d 100644
          posterQuality: String?,
          altTitlesInDesc: Boolean = false,
          scorePosition: String,
-@@ -163,15 +170,15 @@ class Manga(
+@@ -163,15 +171,15 @@ class Manga(
              "discontinued" -> SManga.CANCELLED
              else -> SManga.UNKNOWN
          }
@@ -1342,7 +1820,7 @@ index 2e3126a7..5e24688d 100644
      }
  
      private fun buildExtraInfo(): List<String> = buildList {
-@@ -325,11 +332,23 @@ class ChapterPages(
+@@ -325,11 +333,23 @@ class ChapterPages(
      val items: List<PageDto>,
      private val alt: List<String>? = null,
      private val node: String? = null,

@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.NativeWebViewApi
@@ -54,6 +55,31 @@ abstract class Comix :
     ConfigurableSource {
 
     private val preferences: SharedPreferences by getPreferencesLazy()
+    private val isComicK get() = name == "ComicK (via COMIX)"
+
+    private fun catalog() = ComicKCatalog(
+        maxRating = preferences.contentRating(),
+        request = { url ->
+            val catalogHeaders = headers.newBuilder()
+                .set("Origin", "https://comick.dev")
+                .set("Referer", "https://comick.dev/")
+                .set("Accept", "application/json")
+                .build()
+            client.get(url, catalogHeaders).parseAs<List<ComicKTitle>>()
+        },
+        searchReader = { title ->
+            val url = baseUrl.toHttpUrl().newBuilder()
+                .addPathSegment("browse")
+                .addQueryParameter("q", title)
+                .addQueryParameter("sort", "relevance:desc")
+                .addQueryParameter("page", "1")
+                .build()
+            browseResults(url).result.items
+        },
+        readChapters = { reader, chapters ->
+            fetchComixUpdate(reader, chapters, fetchDetails = false, fetchChapters = true).chapters
+        },
+    )
 
     private val tagIdCache = object : LinkedHashMap<String, List<String>>(
         TAG_ID_CACHE_SIZE,
@@ -67,7 +93,9 @@ abstract class Comix :
         .addInterceptor(::altHostFallback)
         .addInterceptor { chain ->
             val request = chain.request()
-            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost) {
+            if (request.url.fragment?.startsWith(ALT_HOSTS_FRAGMENT) == true || request.url.host == baseUrlHost ||
+                request.url.host == "api.comick.dev" || request.url.host == "meo.comick.pictures"
+            ) {
                 return@addInterceptor chain.proceed(request)
             }
 
@@ -88,7 +116,7 @@ abstract class Comix :
             }
             response
         }
-        .rateLimit(2) { it.host == baseUrlHost }
+        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
         .rateLimit(5)
 
     private val baseUrlHost get() = baseUrl.toHttpUrl().host
@@ -170,6 +198,7 @@ abstract class Comix :
     override fun Headers.Builder.configureHeaders() = add("Accept", "*/*")
 
     override suspend fun getPopularManga(page: Int): MangasPage {
+        if (isComicK) return catalog().browse(page)
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("browse")
             addQueryParameter("sort", "score:desc")
@@ -180,8 +209,13 @@ abstract class Comix :
     }
 
     private suspend fun getMangaListFromBrowse(url: HttpUrl): MangasPage {
+        val results = browseResults(url).result
+        return MangasPage(results.items.map { it.toBasicSManga(baseUrl, preferences.posterQuality()) }, results.hasNextPage())
+    }
+
+    private suspend fun browseResults(url: HttpUrl): SearchResponse {
         val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
-        val searchResponse = runInWebView(
+        return runInWebView(
             url = url.joinBrowseParameters().toString(),
             operation = "browse results",
             buildScript = { passPayloadName ->
@@ -293,14 +327,10 @@ abstract class Comix :
                 """.trimIndent()
             },
         ).parseAs<SearchResponse>()
-
-        val mangaList = searchResponse.result.items.map {
-            it.toBasicSManga(baseUrl, preferences.posterQuality())
-        }
-        return MangasPage(mangaList, searchResponse.result.hasNextPage())
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
+        if (isComicK) return catalog().browse(page, latest = true)
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("browse")
             addQueryParameter("sort", "chapter_updated_at:desc")
@@ -312,6 +342,7 @@ abstract class Comix :
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val keyword = query.trim()
+        if (isComicK) return catalog().browse(page, keyword)
         val authorIds = filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state
             ?.let { resolveTagIdsForNames("author", it) }
             .orEmpty()
@@ -352,6 +383,7 @@ abstract class Comix :
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (isComicK) return catalog().byUrl(url)
         if (!isComixHost(url.host, baseUrlHost)) return null
         if (url.pathSegments.size < 2 || url.pathSegments[0] != "title") return null
 
@@ -401,6 +433,17 @@ abstract class Comix :
     }
 
     override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate = if (isComicK) {
+        catalog().update(manga, chapters, fetchDetails, fetchChapters)
+    } else {
+        fetchComixUpdate(manga, chapters, fetchDetails, fetchChapters)
+    }
+
+    private suspend fun fetchComixUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -528,9 +571,13 @@ abstract class Comix :
         preferences.showTagsInGenres(),
     )
 
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl/title${manga.url}"
+    override fun getMangaUrl(manga: SManga): String = if (isComicK && manga.url.startsWith("/comic/")) {
+        ComicKCatalog.webUrl(manga)
+    } else {
+        "$baseUrl/title${manga.url}"
+    }
 
-    override val supportsRelatedMangas = true
+    override val supportsRelatedMangas get() = !isComicK
 
     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
         val url = getMangaUrl(manga)
@@ -719,7 +766,7 @@ abstract class Comix :
         }
     }
 
-    override fun getFilterList(data: JsonElement?) = sourceFilters().getFilterList()
+    override fun getFilterList(data: JsonElement?) = if (isComicK) FilterList() else sourceFilters().getFilterList()
 
     @OptIn(NativeWebViewApi::class)
     private suspend fun runInWebView(
@@ -871,55 +918,63 @@ abstract class Comix :
             setDefaultValue(true)
         }.let(screen::addPreference)
 
-        ListPreference(screen.context).apply {
-            key = PREF_POSTER_QUALITY
-            title = "Thumbnail Quality"
-            summary = "Change the quality of the thumbnail. Current: %s."
-            entryValues = arrayOf("small", "medium", "large")
-            entries = arrayOf("Small", "Medium", "Large")
-            setDefaultValue("large")
-        }.let(screen::addPreference)
+        if (!isComicK) {
+            ListPreference(screen.context).apply {
+                key = PREF_POSTER_QUALITY
+                title = "Thumbnail Quality"
+                summary = "Change the quality of the thumbnail. Current: %s."
+                entryValues = arrayOf("small", "medium", "large")
+                entries = arrayOf("Small", "Medium", "Large")
+                setDefaultValue("large")
+            }.let(screen::addPreference)
+        }
 
         ListPreference(screen.context).apply {
             key = PREF_CONTENT_RATING
             title = "Content rating"
-            summary = "Maximum content rating shown in popular, latest, and search " +
-                "results. The Content rating filter in search overrides this. " +
-                "Current: %s."
+            summary = if (isComicK) {
+                "Maximum content rating for ComicK results. Current setting is %s."
+            } else {
+                "Maximum content rating shown in popular, latest, and search " +
+                    "results. The Content rating filter in search overrides this. " +
+                    "Current: %s."
+            }
             entries = arrayOf("Show all", "Safe only", "Up to Suggestive", "Up to Erotica", "Up to Pornographic")
             entryValues = arrayOf("", "safe", "suggestive", "erotica", "pornographic")
             setDefaultValue(DEFAULT_CONTENT_RATING)
         }.let(screen::addPreference)
 
-        MultiSelectListPreference(screen.context).apply {
-            key = PREF_DEFAULT_TYPES
-            title = "Default types"
-            summary = "Types to include in popular, latest, and search results. " +
-                "The Type filter in search overrides this."
-            entries = Filters.getTypes().map { it.first }.toTypedArray()
-            entryValues = Filters.getTypes().map { it.second }.toTypedArray()
-            setDefaultValue(Filters.getTypes().map { it.second }.toSet())
-        }.let(screen::addPreference)
+        if (!isComicK) {
+            MultiSelectListPreference(screen.context).apply {
+                key = PREF_DEFAULT_TYPES
+                title = "Default types"
+                summary = "Types to include in popular, latest, and search results. " +
+                    "The Type filter in search overrides this."
+                entries = Filters.getTypes().map { it.first }.toTypedArray()
+                entryValues = Filters.getTypes().map { it.second }.toTypedArray()
+                setDefaultValue(Filters.getTypes().map { it.second }.toSet())
+            }.let(screen::addPreference)
 
-        MultiSelectListPreference(screen.context).apply {
-            key = PREF_DEFAULT_DEMOGRAPHICS
-            title = "Default demographics"
-            summary = "Unticked demographics are hidden from popular, latest, and search " +
-                "results. The Demographic filter in search overrides this."
-            entries = Filters.getDemographics().map { it.first }.toTypedArray()
-            entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
-            setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
-        }.let(screen::addPreference)
+            MultiSelectListPreference(screen.context).apply {
+                key = PREF_DEFAULT_DEMOGRAPHICS
+                title = "Default demographics"
+                summary = "Unticked demographics are hidden from popular, latest, and search " +
+                    "results. The Demographic filter in search overrides this."
+                entries = Filters.getDemographics().map { it.first }.toTypedArray()
+                entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
+                setDefaultValue(Filters.getDemographics().map { it.second }.toSet())
+            }.let(screen::addPreference)
 
-        MultiSelectListPreference(screen.context).apply {
-            key = PREF_BLOCKED_GENRES
-            title = "Blocked genres"
-            summary = "Genres always excluded from results. The search filter " +
-                "can still include a blocked genre as a one-off override."
-            entries = Filters.getGenres().map { it.first }.toTypedArray()
-            entryValues = Filters.getGenres().map { it.second }.toTypedArray()
-            setDefaultValue(emptySet<String>())
-        }.let(screen::addPreference)
+            MultiSelectListPreference(screen.context).apply {
+                key = PREF_BLOCKED_GENRES
+                title = "Blocked genres"
+                summary = "Genres always excluded from results. The search filter " +
+                    "can still include a blocked genre as a one-off override."
+                entries = Filters.getGenres().map { it.first }.toTypedArray()
+                entryValues = Filters.getGenres().map { it.second }.toTypedArray()
+                setDefaultValue(emptySet<String>())
+            }.let(screen::addPreference)
+        }
 
         SwitchPreferenceCompat(screen.context).apply {
             key = DEDUPLICATE_CHAPTERS
@@ -937,6 +992,8 @@ abstract class Comix :
             dialogTitle = "Exclude groups"
             setDefaultValue("")
         }.let(screen::addPreference)
+
+        if (isComicK) return
 
         SwitchPreferenceCompat(screen.context).apply {
             key = ALTERNATIVE_NAMES_IN_DESCRIPTION
@@ -957,7 +1014,7 @@ abstract class Comix :
             title = "Show tags in genre chips"
             summary = "Include the site's narrative tag list (e.g. Demons, " +
                 "Vampires, Time Travel) alongside the curated genres in the " +
-                "manga details. Off by default — the curated set matches what " +
+                "manga details. Off by default â€” the curated set matches what " +
                 "the site itself shows on the page."
             setDefaultValue(false)
         }.let(screen::addPreference)

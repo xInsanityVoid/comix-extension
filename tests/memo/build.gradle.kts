@@ -11,7 +11,7 @@ val generateRefreshHarness = tasks.register("generateRefreshHarness") {
     outputs.file(generatedRefresh)
     doLast {
         val source = productionSource.readText()
-        val start = source.indexOf("    override suspend fun fetchMangaUpdate(")
+        val start = source.indexOf("    private suspend fun fetchComixUpdate(")
         val end = source.indexOf("    private fun JsonObject.mangaDetail()", start)
         check(start >= 0 && end > start) { "Could not locate the production refresh method" }
         generatedRefresh.get().asFile.apply {
@@ -22,7 +22,7 @@ val generateRefreshHarness = tasks.register("generateRefreshHarness") {
                 import eu.kanade.tachiyomi.source.model.*
                 import kotlinx.serialization.json.*
                 class RefreshHarness : RefreshHost() {
-            """.trimIndent() + "\n" + source.substring(start, end) + "}\n")
+            """.trimIndent() + "\n" + source.substring(start, end).replaceFirst("private suspend fun fetchComixUpdate", "override suspend fun fetchMangaUpdate") + "}\n")
         }
     }
 }
@@ -181,7 +181,7 @@ kotlin {
     jvmToolchain(21)
     sourceSets.main {
         kotlin.setSrcDirs(listOf("stubs", comixSourceDir.get(), layout.buildDirectory.dir("generated/refresh"), layout.buildDirectory.dir("generated/resume"), layout.buildDirectory.dir("generated/routing"), layout.buildDirectory.dir("generated/pages"), layout.buildDirectory.dir("generated/image"), layout.buildDirectory.dir("generated/tags"), layout.buildDirectory.dir("generated/manga")))
-        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
+        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/ComicKCatalog.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
     }
 }
 tasks.named("compileKotlin") { dependsOn(generateRefreshHarness, generateResumeHarness, generateRoutingHarness, generatePagesHarness, generateImageHarness, generateTagsHarness, generateMangaHarness) }
@@ -196,6 +196,13 @@ tasks.register<JavaExec>("probeImages") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("eu.kanade.tachiyomi.extension.en.comix.LiveImageProbeKt")
     args(providers.gradleProperty("pagesFile").orElse("").get())
+}
+
+tasks.register<JavaExec>("probeComicK") {
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("eu.kanade.tachiyomi.extension.en.comix.LiveComicKProbeKt")
+    args(providers.gradleProperty("readerCaptures").orElse("").get())
 }
 
 tasks.register<JavaExec>("probeCovers") {

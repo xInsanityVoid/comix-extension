@@ -8,6 +8,7 @@ class SChapter(
     var memo: JsonObject,
     var date_upload: Long = 0L,
     val id: Int = chapter_number.toInt(),
+    var url: String = "",
 )
 
 class SManga(var url: String = "", var memo: JsonObject = JsonObject(emptyMap())) {
@@ -31,3 +32,5 @@ class SManga(var url: String = "", var memo: JsonObject = JsonObject(emptyMap())
 }
 
 class SMangaUpdate(val manga: SManga, val chapters: List<SChapter>)
+
+class MangasPage(val mangas: List<SManga>, val hasNextPage: Boolean)

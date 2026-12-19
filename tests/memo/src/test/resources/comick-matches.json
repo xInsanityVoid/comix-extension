@@ -1,0 +1,472 @@
+[
+  {
+    "catalog": {
+      "title": "Got a Gallery in the Wild",
+      "slug": "got-a-gallery-in-the-wild",
+      "hid": "xwjqdip5",
+      "md_titles": [
+        {
+          "lang": "en",
+          "title": "Got a Gallery in the Wild",
+          "is_default": true
+        },
+        {
+          "lang": "en",
+          "title": "i got a gallery in the wild",
+          "is_default": false
+        },
+        {
+          "lang": "ko",
+          "title": "야생에서 갤러리를 얻었다",
+          "is_default": false
+        }
+      ],
+      "year": 2026,
+      "media_type": "manga",
+      "content_rating": "safe",
+      "last_chapter": 18,
+      "country": "kr",
+      "external_ids": {
+        "anilist": "217098",
+        "myanimelist": "197315",
+        "mangabaka": "602122",
+        "mangaupdates": "sbwq2z3"
+      },
+      "status": 1
+    },
+    "candidates": [
+      {
+        "hid": "20m22",
+        "title": "Got a Gallery in the Wild",
+        "type": "manhwa",
+        "year": 2026,
+        "links": {
+          "al": "https://anilist.co/manga/217098",
+          "mal": null,
+          "mu": "https://www.mangaupdates.com/series/sbwq2z3",
+          "md": null,
+          "mb": "https://mangabaka.org/602122"
+        },
+        "altTitles": [
+          "我在野外获得社区论坛",
+          "야생에서 갤러리를 얻었다"
+        ],
+        "url": "/title/20m22-got-a-gallery-in-the-wild"
+      },
+      {
+        "hid": "g6j53",
+        "title": "GOD EATER - Gallery Collection",
+        "type": "manga",
+        "year": null,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": null,
+          "md": "https://mangadex.org/title/55a51b7f-02e4-4e95-ae4d-d7dda5fcbab0",
+          "mb": null
+        },
+        "altTitles": [
+          "God Eater Gallery Collection",
+          "God　Eater　ギャラリーコレクション"
+        ],
+        "url": "/title/g6j53-god-eater-gallery-collection"
+      },
+      {
+        "hid": "zxd65",
+        "title": "Fear Gallery",
+        "type": "manga",
+        "year": 1998,
+        "links": {
+          "al": "https://anilist.co/manga/71661",
+          "mal": "https://myanimelist.net/manga/41661",
+          "mu": "https://www.mangaupdates.com/series/gu1gcr9",
+          "md": "https://mangadex.org/title/d9b5a9ef-c9dd-45e4-a750-e3dfbf2668be",
+          "mb": "https://mangabaka.org/30726"
+        },
+        "altTitles": [
+          "恐怖ギャラリー",
+          "Kyoufu Gallery"
+        ],
+        "url": "/title/zxd65-fear-gallery"
+      }
+    ],
+    "expectedHid": "20m22",
+    "reported": 18,
+    "available": 18
+  },
+  {
+    "catalog": {
+      "title": "Martial Arts Alone",
+      "slug": "01-martial-art-alone",
+      "hid": "VAth911d",
+      "md_titles": [
+        {
+          "lang": "en",
+          "title": "Martial Arts Alone",
+          "is_default": true
+        },
+        {
+          "lang": "en",
+          "title": "Solo Martial Arts",
+          "is_default": false
+        },
+        {
+          "lang": "ko",
+          "title": "나 홀로 무공",
+          "is_default": false
+        }
+      ],
+      "year": 2023,
+      "media_type": "manga",
+      "content_rating": "safe",
+      "last_chapter": 115,
+      "country": "kr",
+      "external_ids": {
+        "anilist": "194716",
+        "myanimelist": "168366",
+        "mangabaka": "2105",
+        "mangaupdates": "96l83yc"
+      },
+      "status": 2
+    },
+    "candidates": [
+      {
+        "hid": "7l6e",
+        "title": "Martial Arts Alone",
+        "type": "manhwa",
+        "year": 2023,
+        "links": {
+          "al": "https://anilist.co/manga/194716",
+          "mal": "https://myanimelist.net/manga/168366",
+          "mu": "https://www.mangaupdates.com/series/96l83yc",
+          "md": "https://mangadex.org/title/75a4de8c-094f-4a2f-ac69-00a0b850ec59",
+          "mb": "https://mangabaka.org/2105"
+        },
+        "altTitles": [
+          "나 홀로 무공",
+          "Мой сольный воинский подвиг"
+        ],
+        "url": "/title/7l6e-martial-arts-alone"
+      },
+      {
+        "hid": "gm3qk",
+        "title": "Final Martial Arts",
+        "type": "manhwa",
+        "year": 2017,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": "https://www.mangaupdates.com/series/24u8g6h",
+          "md": null,
+          "mb": "https://mangabaka.org/89329"
+        },
+        "altTitles": [
+          "Final Martial Art",
+          "The Final Martial Art"
+        ],
+        "url": "/title/gm3qk-final-martial-arts"
+      },
+      {
+        "hid": "e9n5m",
+        "title": "Absolute Martial Arts",
+        "type": "manhwa",
+        "year": 2020,
+        "links": {
+          "al": "https://anilist.co/manga/123556",
+          "mal": "https://myanimelist.net/manga/190434",
+          "mu": "https://www.mangaupdates.com/series/9lmxfyb",
+          "md": "https://mangadex.org/title/6166c08e-cca6-4a25-9233-14be0d0ab9d2",
+          "mb": "https://mangabaka.org/42802"
+        },
+        "altTitles": [
+          "절대무신",
+          "絶代武神～伝説の始まり～"
+        ],
+        "url": "/title/e9n5m-absolute-martial-arts"
+      }
+    ],
+    "expectedHid": "7l6e",
+    "reported": 115,
+    "available": 115
+  },
+  {
+    "catalog": {
+      "title": "The Maxed-out Player",
+      "slug": "01-max-level-player",
+      "hid": "R6AB5tN_",
+      "md_titles": [
+        {
+          "lang": "en",
+          "title": "Max Talent Player",
+          "is_default": false
+        },
+        {
+          "lang": "en",
+          "title": "Max Level Player",
+          "is_default": false
+        },
+        {
+          "lang": "en",
+          "title": "The Maxed-out Player",
+          "is_default": true
+        }
+      ],
+      "year": 2023,
+      "media_type": "manga",
+      "content_rating": "safe",
+      "last_chapter": 164,
+      "country": "kr",
+      "external_ids": {
+        "anilist": "166159",
+        "myanimelist": "157258",
+        "mangabaka": "1143",
+        "mangaupdates": "chc1vt4"
+      },
+      "status": 1
+    },
+    "candidates": [
+      {
+        "hid": "eqyg",
+        "title": "The Maxed-Out Player",
+        "type": "manhwa",
+        "year": 2023,
+        "links": {
+          "al": "https://anilist.co/manga/166159",
+          "mal": "https://myanimelist.net/manga/157258",
+          "mu": "https://www.mangaupdates.com/series/chc1vt4",
+          "md": "https://mangadex.org/title/d65f4c46-9e71-482c-9959-3a3c469eac29",
+          "mb": "https://mangabaka.org/1143"
+        },
+        "altTitles": [
+          "Max Level Player",
+          "만렙 플레이어"
+        ],
+        "url": "/title/eqyg-the-maxed-out-player"
+      },
+      {
+        "hid": "39x0",
+        "title": "Maxed Talent Player",
+        "type": "manhwa",
+        "year": 2024,
+        "links": {
+          "al": "https://anilist.co/manga/175903",
+          "mal": "https://myanimelist.net/manga/174106",
+          "mu": "https://www.mangaupdates.com/series/79y7l9q",
+          "md": "https://mangadex.org/title/fe2e8d39-6644-4e5f-aadc-32c26406073b",
+          "mb": "https://mangabaka.org/4625"
+        },
+        "altTitles": [
+          "Talent Management Player",
+          "A Talented Player"
+        ],
+        "url": "/title/39x0-maxed-talent-player"
+      },
+      {
+        "hid": "j2mn3",
+        "title": "MAXED OUT!",
+        "type": "other",
+        "year": 2025,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": null,
+          "md": "https://mangadex.org/title/cd5d127b-f152-4311-a8d0-737e5d8ebfbc",
+          "mb": null
+        },
+        "altTitles": [],
+        "url": "/title/j2mn3-maxed-out"
+      }
+    ],
+    "expectedHid": "eqyg",
+    "reported": 164,
+    "available": 163
+  },
+  {
+    "catalog": {
+      "title": "The Shepherd Wizard",
+      "slug": "the-shepherd-wizard",
+      "hid": "j1fxobBp",
+      "md_titles": [
+        {
+          "lang": "de",
+          "title": "Der Schäfer ist ein Magier",
+          "is_default": false
+        },
+        {
+          "lang": "en",
+          "title": "The Shepherd Wizard",
+          "is_default": true
+        },
+        {
+          "lang": "es",
+          "title": "El pastor hechicero",
+          "is_default": false
+        }
+      ],
+      "year": 2026,
+      "media_type": "manga",
+      "content_rating": "safe",
+      "last_chapter": 47,
+      "country": "kr",
+      "external_ids": {
+        "anilist": "208208",
+        "myanimelist": "191370",
+        "mangabaka": "579689",
+        "mangaupdates": "c3zfmhy"
+      },
+      "status": 1
+    },
+    "candidates": [
+      {
+        "hid": "vwk5z",
+        "title": "The Shepherd Wizard",
+        "type": "manhwa",
+        "year": 2026,
+        "links": {
+          "al": "https://anilist.co/manga/208208",
+          "mal": "https://myanimelist.net/manga/191370",
+          "mu": "https://www.mangaupdates.com/series/c3zfmhy",
+          "md": "https://mangadex.org/title/7c7e605b-3122-4be1-a14b-940729570d3e",
+          "mb": "https://mangabaka.org/579689"
+        },
+        "altTitles": [
+          "양치기 마법사"
+        ],
+        "url": "/title/vwk5z-the-shepherd-wizard"
+      },
+      {
+        "hid": "rrgel",
+        "title": "The New Shepherd Dog",
+        "type": "manhua",
+        "year": 2021,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": "https://www.mangaupdates.com/series/nmuq4au",
+          "md": "https://mangadex.org/title/939a8a92-fa03-4f76-8a89-3e9c1e7036b4",
+          "mb": "https://mangabaka.org/48854"
+        },
+        "altTitles": [
+          "狼和牧羊犬合集"
+        ],
+        "url": "/title/rrgel-the-new-shepherd-dog"
+      },
+      {
+        "hid": "875kn",
+        "title": "Shiba-kun to Shepherd-san",
+        "type": "manga",
+        "year": 2016,
+        "links": {
+          "al": "https://anilist.co/manga/101427",
+          "mal": "https://myanimelist.net/manga/113604",
+          "mu": "https://www.mangaupdates.com/series/9tgcg4j",
+          "md": null,
+          "mb": "https://mangabaka.org/107745"
+        },
+        "altTitles": [
+          "Shiba and Shepherd",
+          "小柴与牧羊犬先生"
+        ],
+        "url": "/title/875kn-shiba-kun-to-shepherd-san"
+      }
+    ],
+    "expectedHid": "vwk5z",
+    "reported": 47,
+    "available": 47
+  },
+  {
+    "catalog": {
+      "title": "The Unlimited Bacteriomancer",
+      "slug": "the-unlimited-bacteriomancer",
+      "hid": "0BE56jlT",
+      "md_titles": [
+        {
+          "lang": "en",
+          "title": "Unlimited Bacterimancer",
+          "is_default": false
+        },
+        {
+          "lang": "en",
+          "title": "The Unlimited Bacteriomancer",
+          "is_default": true
+        },
+        {
+          "lang": "en",
+          "title": "Unlimited Bacteria Magician",
+          "is_default": false
+        }
+      ],
+      "year": 2026,
+      "media_type": "manga",
+      "content_rating": "safe",
+      "last_chapter": 24,
+      "country": "kr",
+      "external_ids": {
+        "anilist": "219201",
+        "myanimelist": "196928",
+        "mangabaka": "602040",
+        "mangaupdates": "kjistsu"
+      },
+      "status": 1
+    },
+    "candidates": [
+      {
+        "hid": "0080d",
+        "title": "The Unlimited Bacteriomancer",
+        "type": "manhwa",
+        "year": 2026,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": "https://www.mangaupdates.com/series/kjistsu",
+          "md": null,
+          "mb": "https://mangabaka.org/602040"
+        },
+        "altTitles": [
+          "Unlimited Bacteria Magician",
+          "Mujehanui Segyunsulsa"
+        ],
+        "url": "/title/0080d-the-unlimited-bacteriomancer"
+      },
+      {
+        "hid": "rgxqv",
+        "title": "Rise of the Limitless Necromancer",
+        "type": "manhua",
+        "year": 2026,
+        "links": {
+          "al": null,
+          "mal": null,
+          "mu": "https://www.mangaupdates.com/series/s015vlo",
+          "md": null,
+          "mb": "https://mangabaka.org/595795"
+        },
+        "altTitles": [
+          "The Unlimited Necromancer",
+          "最弱ネクロマンサーは召喚制限解除で無双する"
+        ],
+        "url": "/title/rgxqv-rise-of-the-limitless-necromancer"
+      },
+      {
+        "hid": "63120",
+        "title": "The Unlimited - Hyoubu Kyousuke",
+        "type": "manga",
+        "year": 2013,
+        "links": {
+          "al": "https://anilist.co/manga/79319",
+          "mal": "https://myanimelist.net/manga/49319",
+          "mu": "https://www.mangaupdates.com/series/vmzk5qr",
+          "md": "https://mangadex.org/title/fb45bda2-a387-475a-b0d6-18eeed806391",
+          "mb": "https://mangabaka.org/17418"
+        },
+        "altTitles": [
+          "Zettai Karen Children: THE UNLIMITED - Hyoubu Kyousuke",
+          "THE UNLIMITED 兵部京介"
+        ],
+        "url": "/title/63120-the-unlimited-hyoubu-kyousuke"
+      }
+    ],
+    "expectedHid": "0080d",
+    "reported": 24,
+    "available": 24
+  }
+]

@@ -40,11 +40,11 @@ class TagSearchHit(val id: Int, val label: String)
 @Serializable
 class Manga(
     val hid: String,
-    private val title: String,
-    private val altTitles: List<String> = emptyList(),
+    internal val title: String,
+    internal val altTitles: List<String> = emptyList(),
     @SerialName("alt_titles") private val altTitlesOld: List<String> = emptyList(),
     private val synopsis: String? = null,
-    private val type: String = "",
+    internal val type: String = "",
     private val poster: Poster? = null,
     private val status: String = "",
     private val contentRating: String = "safe",
@@ -63,9 +63,10 @@ class Manga(
     private val ratedCount: Long = 0L,
     private val followsTotal: Long = 0L,
     private val rank: Int = 0,
-    private val year: Int? = null,
+    internal val year: Int? = null,
     private val originalLanguage: String? = null,
-    private val links: Map<String, String?>? = null,
+    internal val links: Map<String, String?>? = null,
+    internal val hasChapters: Boolean? = null,
     private val url: String? = null,
     val chapterUpdatedAtFormatted: String? = null,
 ) {
