@@ -452,7 +452,7 @@ index 00000000..f5252c3b
 +})();
 diff --git a/src/en/comickreader/build.gradle.kts b/src/en/comickreader/build.gradle.kts
 new file mode 100644
-index 00000000..6f620a88
+index 00000000..8c39c4d3
 --- /dev/null
 +++ b/src/en/comickreader/build.gradle.kts
 @@ -0,0 +1,28 @@
@@ -464,7 +464,7 @@ index 00000000..6f620a88
 +
 +keiyoushi {
 +    name = "ComicK"
-+    versionCode = 2
++    versionCode = 3
 +    contentWarning = ContentWarning.MIXED
 +    libVersion = "1.6"
 +
@@ -1080,12 +1080,65 @@ index 00000000..75eed801
 +    name += " · $site"
 +    return this
 +}
+diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterRefreshQueue.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterRefreshQueue.kt
+new file mode 100644
+index 00000000..c05987dd
+--- /dev/null
++++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ChapterRefreshQueue.kt
+@@ -0,0 +1,47 @@
++package eu.kanade.tachiyomi.extension.en.comickreader
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.sync.withPermit
++import okhttp3.HttpUrl
++import java.io.IOException
++import kotlin.random.Random
++
++internal class ChapterListStall(message: String) : IOException(message)
++
++// Queue library work before opening a browser. Some readers never call the
++// native request interceptor, so spacing only requests inside it is insufficient.
++internal class ChapterRefreshQueue(
++    private val now: () -> Long = System::nanoTime,
++    private val gapMs: () -> Long = { Random.nextLong(2500L, 5000L) },
++    private val pause: suspend (Long) -> Unit = { delay(it) },
++) {
++    private val browsers = Semaphore(2)
++    private val starts = Mutex()
++    private var nextStart: Long? = null
++
++    private suspend fun <T> attempt(url: HttpUrl, load: suspend (HttpUrl) -> T): T {
++        starts.withLock {
++            val wait = nextStart?.let { it - now() } ?: 0L
++            if (wait > 0) pause((wait + 999_999L) / 1_000_000L)
++            nextStart = now() + gapMs() * 1_000_000L
++        }
++        return load(url)
++    }
++
++    suspend fun <T> load(preferred: HttpUrl, fetch: suspend (HttpUrl) -> T): T = browsers.withPermit {
++        try {
++            attempt(preferred, fetch)
++        } catch (stall: ChapterListStall) {
++            val mirror = when (preferred.host) {
++                "comix.li" -> "comix.ws"
++                "comix.ws" -> "comix.li"
++                else -> throw stall
++            }
++            // A new browser gets its own deadline and rechecks the saved page boundary.
++            attempt(preferred.newBuilder().host(mirror).build(), fetch)
++        }
++    }
++}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
 new file mode 100644
-index 00000000..b3709d83
+index 00000000..bd6ddd87
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,729 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import android.content.SharedPreferences
@@ -1112,6 +1165,8 @@ index 00000000..b3709d83
 +import keiyoushi.utils.parseAs
 +import keiyoushi.utils.runWebView
 +import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.longOrNull
 +import okhttp3.CacheControl
 +import okhttp3.Headers
 +import okhttp3.HttpUrl
@@ -1126,6 +1181,7 @@ index 00000000..b3709d83
 +import org.jsoup.nodes.Document
 +import java.io.IOException
 +import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
 +import java.util.concurrent.atomic.AtomicInteger
 +import java.util.concurrent.atomic.AtomicLong
 +import kotlin.coroutines.cancellation.CancellationException
@@ -1481,16 +1537,18 @@ index 00000000..b3709d83
 +        knownIds: List<Int>,
 +    ): ChapterList {
 +        val mangaId = manga.url.removePrefix("/").substringBefore('-')
-+        val resume = readChapterListResume(mangaId)
-+        val payload = runInWebView(
-+            url = "$baseUrl/title/$mangaId",
-+            operation = "chapter list",
-+            isDataRequest = { it.isChapterListRequest() },
-+            onProgress = { saveChapterListResume(mangaId, it) },
-+        ) { passPayloadName, _, progressName ->
-+            "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
-+                "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
-+                "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
++        val payload = chapterRefreshQueue.load("$baseUrl/title/$mangaId".toHttpUrl()) { address ->
++            val resume = if (knownIds.isEmpty()) readChapterListResume(mangaId) else null
++            runInWebView(
++                url = address.toString(),
++                operation = "chapter list",
++                isDataRequest = { it.isChapterListRequest() },
++                onProgress = { saveChapterListResume(mangaId, it) },
++            ) { passPayloadName, _, progressName ->
++                "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
++                    "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
++                    "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
++            }
 +        }
 +        return payload.parseAs<ChapterList>()
 +    }
@@ -1501,6 +1559,10 @@ index 00000000..b3709d83
 +                ?.takeIf { it.toByteArray().size <= MAX_CHAPTER_LIST_RESUME_BYTES }
 +                ?: return@synchronized null
 +            val resume = state.parseAs<JsonObject>()
++            val savedAt = (resume["savedAt"] as? JsonPrimitive)?.longOrNull
++            if (savedAt != null && System.currentTimeMillis() - savedAt !in 0L until 300_000L) {
++                return@synchronized null
++            }
 +            saveChapterListResume(mangaId, state)
 +            resume
 +        }
@@ -1594,12 +1656,18 @@ index 00000000..b3709d83
 +        onProgress: (String) -> Unit = {},
 +        pageScript: (passPayloadName: String, rejectName: String, progressName: String) -> String = { _, _, _ -> "" },
 +    ): String {
-+        val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
-+        val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
++        val chapterList = operation == "chapter list"
++        val waitSeconds = when {
++            chapterList -> CHAPTER_LIST_IDLE_SECONDS
++            isDataRequest != null -> DATA_REQUEST_WAIT_SECONDS
++            else -> WEBVIEW_TIMEOUT_SECONDS
++        }
 +        // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
 +        val requestedPage = AtomicInteger(-1)
 +        val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
 +        return runWebView(timeout = Duration.INFINITE) {
++            val timeoutDeadline = AtomicLong(Long.MAX_VALUE)
++            val canRetry = AtomicBoolean(chapterList)
 +            userAgent = headers["User-Agent"].orEmpty()
 +            blockImages = true
 +
@@ -1608,13 +1676,21 @@ index 00000000..b3709d83
 +                val requestUrl = request.url?.toString()?.toHttpUrlOrNull()
 +                    ?: return@interceptRequest emptyResponse
 +                if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
++                if (requestUrl.encodedPath.startsWith("/@waf/") || requestUrl.host == "challenges.cloudflare.com") {
++                    canRetry.set(false)
++                }
 +                if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isHtmlRequest(request.requestHeaders)) {
 +                    reject(Exception("Open $baseUrl in WebView to complete verification, then refresh."))
 +                    return@interceptRequest emptyResponse
 +                }
 +                val isData = isDataRequest?.invoke(requestUrl) == true
 +                if (isData) requestedPage.compareAndSet(-1, 0)
-+                if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
++                if (requestUrl.isChapterListRequest()) {
++                    // Only two list browsers can contend here. Keep native pacing for
++                    // overlapping archive pages without charging this wait as network time.
++                    if (isData) timeoutDeadline.set(System.nanoTime() + (waitSeconds + 5L).seconds.inWholeNanoseconds)
++                    chapterListPacer.waitForSlot()
++                }
 +                if (isData) {
 +                    timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
 +                }
@@ -1652,7 +1728,8 @@ index 00000000..b3709d83
 +            }
 +            poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
 +                if (System.nanoTime() >= timeoutDeadline.get()) {
-+                    reject(Exception(timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())))
++                    val message = timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())
++                    reject(if (canRetry.get()) ChapterListStall(message) else IOException(message))
 +                } else if (captureScript != null) {
 +                    evaluateJs(captureScript)
 +                }
@@ -1674,7 +1751,26 @@ index 00000000..b3709d83
 +                ${pageScript(passPayloadName, rejectName, progressName)}
 +                })();
 +            """.trimIndent()
-+            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
++            val origins = setOf(siteOrigin, "https://comix.li")
++            injectAtDocumentStart(bootstrapScript, origins)
++            if (chapterList) {
++                // Starting after the site has already loaded misses the request client.
++                // Only report a missed startup on a real title document, never an error page.
++                onPageFinished { finished ->
++                    val current = finished.toHttpUrlOrNull()
++                    if (current != null && current.isHttps && current.port == 443 &&
++                        ("https://" + current.host) in origins && current.pathSegments.firstOrNull() == "title" &&
++                        requestedPage.get() <= 0
++                    ) {
++                        evaluateJs("!$startFlagName && !!document.querySelector('script#initial-data')") { missed ->
++                            if (missed == "true" && canRetry.get() && requestedPage.get() <= 0) {
++                                reject(ChapterListStall("Chapter list did not start on ${current.host}. Refresh to retry."))
++                            }
++                        }
++                    }
++                }
++            }
++            timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
 +            loadUrl(url)
 +        }
 +    }
@@ -1758,6 +1854,8 @@ index 00000000..b3709d83
 +        private const val CHAPTER_LIST_RESUME_ORDER = "chapterListResumeOrder"
 +        private const val MAX_CHAPTER_LIST_RESUMES = 8
 +        private const val MAX_CHAPTER_LIST_RESUME_BYTES = 1024 * 1024
++        private const val CHAPTER_LIST_IDLE_SECONDS = 15L
++        private val chapterRefreshQueue = ChapterRefreshQueue()
 +        private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
 +        private val SCRAMBLE_PATH_FALLBACK_REGEX = Regex("/(?:i5|s?i+)/")
 +        private val SERVER_ERROR_CODES = setOf(502, 503, 522, 523)
@@ -3176,7 +3274,7 @@ index 00000000..a4b721a9
 +    }
 +}
 diff --git a/src/en/comix/assets/chapter_list.js b/src/en/comix/assets/chapter_list.js
-index d7dad967..a794f1bc 100644
+index d7dad967..f403442f 100644
 --- a/src/en/comix/assets/chapter_list.js
 +++ b/src/en/comix/assets/chapter_list.js
 @@ -1,10 +1,6 @@
@@ -3188,12 +3286,12 @@ index d7dad967..a794f1bc 100644
 -    const MAX_TAPS = 3;
 -    const MAX_SWIPES = 15;
 +// Read chapter lists using the same site GET client as the chapter reader.
-+(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null) => {
++(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null, verifyCoverage = false) => {
 +    const PAGE_SIZE = 100;
      const known = new Set(knownIds);
      const chapters = [];
      const isChapter = (item) => item &&
-@@ -12,37 +8,9 @@
+@@ -12,178 +8,47 @@
          typeof item.number === "number" &&
          typeof item.url === "string" &&
          item.url.includes(chapterPath);
@@ -3234,9 +3332,11 @@ index d7dad967..a794f1bc 100644
      });
      // The detail lives in the same document, so the caller reads the manga from this one load
      const queries = () => {
-@@ -51,139 +19,36 @@
+         try { return JSON.parse(document.querySelector("script#initial-data")?.textContent || "null")?.queries || null; }
+         catch (e) { return null; }
      };
-     const finish = (complete, error) => pass(JSON.stringify({ chapters, complete, error, queries: queries() }));
+-    const finish = (complete, error) => pass(JSON.stringify({ chapters, complete, error, queries: queries() }));
++    const finish = (complete, error, usedSaved = false) => pass(JSON.stringify({ chapters, complete, error, usedSaved, queries: queries() }));
      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 -    const between = (from, to) => from + Math.random() * (to - from);
 -    const section = () => document.querySelector(".mpage__chapters");
@@ -3396,7 +3496,7 @@ index d7dad967..a794f1bc 100644
          const ids = new Set();
          let meta;
          let removed = false;
-@@ -193,25 +58,58 @@
+@@ -193,25 +58,64 @@
              if (meta && result.meta.total < meta.total) removed = true;
              meta = result.meta;
          };
@@ -3404,6 +3504,12 @@ index d7dad967..a794f1bc 100644
 -            const result = await readPage(api, page);
 +        const first = await readPage(get, 1);
 +        add(first);
++        if (verifyCoverage) {
++            // Without the saved settings marker an overlap alone is insufficient.
++            if (ids.size < meta.total && first.items.some(item => known.has(item.id)) &&
++                new Set([...known, ...ids]).size === meta.total) return finish(true, null, true);
++            known.clear();
++        }
 +        if (first.items.some((item) => known.has(item.id))) return finish(true);
 +
 +        // A reader can cancel the request before its full walk completes. Recheck page one before
@@ -3834,7 +3940,7 @@ index c9cbd865..05268fef 100644
  
      const start = () => read().catch((e) => {
 diff --git a/src/en/comix/build.gradle.kts b/src/en/comix/build.gradle.kts
-index 523b26a1..9a7ff02c 100644
+index 523b26a1..3acd435d 100644
 --- a/src/en/comix/build.gradle.kts
 +++ b/src/en/comix/build.gradle.kts
 @@ -6,7 +6,7 @@ plugins {
@@ -3842,7 +3948,7 @@ index 523b26a1..9a7ff02c 100644
  keiyoushi {
      name = "Comix"
 -    versionCode = 54
-+    versionCode = 73
++    versionCode = 74
      contentWarning = ContentWarning.MIXED
      libVersion = "1.6"
  
@@ -3885,11 +3991,64 @@ index 00000000..3f1d204a
 +    .filter { CHAPTER_LIST_DEDUPLICATED_MEMO in it.memo }
 +    .maxByOrNull { it.chapter_number }
 +    ?.memo
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ChapterRefreshQueue.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ChapterRefreshQueue.kt
+new file mode 100644
+index 00000000..bbf778f7
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/ChapterRefreshQueue.kt
+@@ -0,0 +1,47 @@
++package eu.kanade.tachiyomi.extension.en.comix
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.sync.withPermit
++import okhttp3.HttpUrl
++import java.io.IOException
++import kotlin.random.Random
++
++internal class ChapterListStall(message: String) : IOException(message)
++
++// Queue library work before opening a browser. Some readers never call the
++// native request interceptor, so spacing only requests inside it is insufficient.
++internal class ChapterRefreshQueue(
++    private val now: () -> Long = System::nanoTime,
++    private val gapMs: () -> Long = { Random.nextLong(2500L, 5000L) },
++    private val pause: suspend (Long) -> Unit = { delay(it) },
++) {
++    private val browsers = Semaphore(2)
++    private val starts = Mutex()
++    private var nextStart: Long? = null
++
++    private suspend fun <T> attempt(url: HttpUrl, load: suspend (HttpUrl) -> T): T {
++        starts.withLock {
++            val wait = nextStart?.let { it - now() } ?: 0L
++            if (wait > 0) pause((wait + 999_999L) / 1_000_000L)
++            nextStart = now() + gapMs() * 1_000_000L
++        }
++        return load(url)
++    }
++
++    suspend fun <T> load(preferred: HttpUrl, fetch: suspend (HttpUrl) -> T): T = browsers.withPermit {
++        try {
++            attempt(preferred, fetch)
++        } catch (stall: ChapterListStall) {
++            val mirror = when (preferred.host) {
++                "comix.li" -> "comix.ws"
++                "comix.ws" -> "comix.li"
++                else -> throw stall
++            }
++            // A new browser gets its own deadline and rechecks the saved page boundary.
++            attempt(preferred.newBuilder().host(mirror).build(), fetch)
++        }
++    }
++}
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-index b9bc9c66..eacbdec7 100644
+index b9bc9c66..fee73235 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
-@@ -23,7 +23,6 @@ import keiyoushi.utils.booleanOrNull
+@@ -23,13 +23,14 @@ import keiyoushi.utils.booleanOrNull
  import keiyoushi.utils.firstInstanceOrNull
  import keiyoushi.utils.getPreferencesLazy
  import keiyoushi.utils.int
@@ -3897,7 +4056,23 @@ index b9bc9c66..eacbdec7 100644
  import keiyoushi.utils.parseAs
  import keiyoushi.utils.runWebView
  import keiyoushi.utils.string
-@@ -173,7 +172,7 @@ abstract class Comix :
+ import kotlinx.serialization.json.JsonElement
+ import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
+ import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.longOrNull
+ import kotlinx.serialization.json.put
+ import okhttp3.Headers
+ import okhttp3.HttpUrl
+@@ -42,6 +43,7 @@ import okhttp3.Response
+ import okio.Buffer
+ import org.json.JSONObject
+ import java.io.IOException
++import java.util.concurrent.atomic.AtomicBoolean
+ import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.atomic.AtomicLong
+ import kotlin.random.Random
+@@ -173,7 +175,7 @@ abstract class Comix :
      override suspend fun getPopularManga(page: Int): MangasPage {
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
@@ -3906,7 +4081,7 @@ index b9bc9c66..eacbdec7 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -181,35 +180,10 @@ abstract class Comix :
+@@ -181,35 +183,10 @@ abstract class Comix :
      }
  
      private suspend fun getMangaListFromBrowse(url: HttpUrl): MangasPage {
@@ -3945,7 +4120,7 @@ index b9bc9c66..eacbdec7 100644
              buildScript = { passPayloadName ->
                  """
                      (function () {
-@@ -255,8 +229,9 @@ abstract class Comix :
+@@ -255,8 +232,9 @@ abstract class Comix :
                          const shouldCaptureUrl = rawUrl => {
                              try {
                                  const url = new URL(rawUrl || '', window.location.origin);
@@ -3956,7 +4131,7 @@ index b9bc9c66..eacbdec7 100644
                                  return url.searchParams.get('keyword') === expectedKeyword;
                              } catch (e) {
                                  return false;
-@@ -269,7 +244,7 @@ abstract class Comix :
+@@ -269,7 +247,7 @@ abstract class Comix :
                                  return originalFetch.apply(this, arguments).then(response => {
                                      try {
                                          const url = response && response.url || '';
@@ -3965,7 +4140,7 @@ index b9bc9c66..eacbdec7 100644
                                              response.clone().text().then(captureText).catch(() => {});
                                          }
                                      } catch (e) {}
-@@ -287,7 +262,16 @@ abstract class Comix :
+@@ -287,7 +265,16 @@ abstract class Comix :
                          XMLHttpRequest.prototype.send = function () {
                              this.addEventListener('load', function () {
                                  try {
@@ -3983,7 +4158,7 @@ index b9bc9c66..eacbdec7 100644
                                          captureText(this.responseText);
                                      }
                                  } catch (e) {}
-@@ -311,7 +295,7 @@ abstract class Comix :
+@@ -311,7 +298,7 @@ abstract class Comix :
          ).parseAs<SearchResponse>()
  
          val mangaList = searchResponse.result.items.map {
@@ -3992,7 +4167,7 @@ index b9bc9c66..eacbdec7 100644
          }
          return MangasPage(mangaList, searchResponse.result.hasNextPage())
      }
-@@ -319,7 +303,7 @@ abstract class Comix :
+@@ -319,7 +306,7 @@ abstract class Comix :
      override suspend fun getLatestUpdates(page: Int): MangasPage {
          val url = baseUrl.toHttpUrl().newBuilder().apply {
              addPathSegment("browse")
@@ -4001,7 +4176,7 @@ index b9bc9c66..eacbdec7 100644
              addQueryParameter("page", page.toString())
              applyPreferenceFilters()
          }.build()
-@@ -327,6 +311,7 @@ abstract class Comix :
+@@ -327,6 +314,7 @@ abstract class Comix :
      }
  
      override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -4009,7 +4184,7 @@ index b9bc9c66..eacbdec7 100644
          val authorIds = filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state
              ?.let { resolveTagIdsForNames("author", it) }
              .orEmpty()
-@@ -341,23 +326,24 @@ abstract class Comix :
+@@ -341,23 +329,24 @@ abstract class Comix :
          val url = baseUrl.toHttpUrl().newBuilder()
              .addPathSegment("browse")
              .apply {
@@ -4042,7 +4217,7 @@ index b9bc9c66..eacbdec7 100644
  
                  addQueryParameter("page", page.toString())
              }.build()
-@@ -366,7 +352,7 @@ abstract class Comix :
+@@ -366,7 +355,7 @@ abstract class Comix :
      }
  
      override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -4051,7 +4226,7 @@ index b9bc9c66..eacbdec7 100644
          if (url.pathSegments.size < 2 || url.pathSegments[0] != "title") return null
  
          val mangaSlug = url.pathSegments[1]
-@@ -404,12 +390,12 @@ abstract class Comix :
+@@ -404,12 +393,12 @@ abstract class Comix :
          val cacheKey = "$type\u0000${name.lowercase()}"
          synchronized(tagIdCache) { tagIdCache[cacheKey] }?.let { return it }
  
@@ -4066,7 +4241,7 @@ index b9bc9c66..eacbdec7 100644
          synchronized(tagIdCache) { tagIdCache[cacheKey] = ids }
          return ids
      }
-@@ -430,24 +416,22 @@ abstract class Comix :
+@@ -430,44 +419,58 @@ abstract class Comix :
          val scanlatorBlacklist = preferences.scanlatorBlacklist()
          val blacklistSignature = scanlatorBlacklist.sorted().joinToString(",")
          // List settings live on the newest chapter; browse and search results replace a non-library entry's memo
@@ -4086,10 +4261,19 @@ index b9bc9c66..eacbdec7 100644
 -            val fetchedAt = listMemo[CHAPTER_LIST_FETCHED_AT_MEMO]?.long ?: return@run false
 -            val uploadedBy = detailBeforeChapters?.chapterUpdatedAtFormatted?.let { parseRelativeDate(it, latest = true) } ?: 0L
 -            uploadedBy in 1..fetchedAt
++        // Restores and some hosts keep the chapter URLs but omit the extension memo.
++        // Only reuse these releases if the live first page accounts for the entire list.
++        val sourceId = manga.url.removePrefix("/").substringBefore('-')
++        val verifyCoverage = fetchChapters && !fetchUntilKnown && preferences.fetchChaptersUntilKnown() &&
++            CHAPTER_LIST_DEDUPLICATED_MEMO !in listMemo && CHAPTER_LIST_COMPLETE_MEMO !in listMemo &&
++            !deduplicateChapters && scanlatorBlacklist.isEmpty() && chapters.isNotEmpty() &&
++            chapters.all { it.url.startsWith("title/$sourceId-") || it.url.startsWith("title/$sourceId/") }
 +        val knownIds = if (fetchUntilKnown) {
 +            // The newest upload may be hidden by deduplication or a scanlator filter.
 +            // Keep its ID too, so unchanged lists do not walk through those uploads again.
 +            chapters.mapNotNull { it.chapterId() } + listOfNotNull(listMemo[CHAPTER_LIST_LATEST_ID_MEMO]?.int)
++        } else if (verifyCoverage) {
++            chapters.mapNotNull { it.chapterId() }.distinct().takeIf { it.size == chapters.size }.orEmpty()
 +        } else {
 +            emptyList()
          }
@@ -4098,12 +4282,15 @@ index b9bc9c66..eacbdec7 100644
 -        val updatedChapters = if (fetchChapters && !unchanged) {
 +        val updatedChapters = if (fetchChapters) {
              // Site dates are relative ("2w ago"), so keep the date a chapter was first stored with
-             val knownDates = chapters.mapNotNull { chapter ->
-                 chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
-@@ -455,19 +439,19 @@ abstract class Comix :
+-            val knownDates = chapters.mapNotNull { chapter ->
+-                chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
++            val savedById = chapters.mapNotNull { chapter ->
++                chapter.chapterId()?.let { it to chapter }
+             }.toMap()
              val mangaSlug = manga.url.removePrefix("/")
              val fetchStartedAt = System.currentTimeMillis()
-             val chapterList = getWebViewChapterList(manga, knownIds)
+-            val chapterList = getWebViewChapterList(manga, knownIds)
++            val chapterList = getWebViewChapterList(manga, knownIds, verifyCoverage)
 +            // A failed refresh must not be reported as an unchanged list or overwrite saved chapters.
 +            if (!chapterList.complete) {
 +                throw Exception(chapterList.error ?: "Chapter list is incomplete")
@@ -4117,15 +4304,23 @@ index b9bc9c66..eacbdec7 100644
 -                throw Exception(chapterList.error ?: "Chapter list is incomplete")
 -            }
              val fetched = chapterList.chapters.map { it.toSChapter(mangaSlug) }.onEach { chapter ->
-                 chapter.chapterId()?.let(knownDates::get)?.let { chapter.date_upload = it }
+-                chapter.chapterId()?.let(knownDates::get)?.let { chapter.date_upload = it }
++                chapter.chapterId()?.let(savedById::get)?.let { saved ->
++                    if (saved.date_upload > 0) chapter.date_upload = saved.date_upload
++                    // Readers key progress by URL. A changed title slug is still the same upload.
++                    if (saved.url.startsWith("title/$sourceId-") || saved.url.startsWith("title/$sourceId/")) {
++                        chapter.url = saved.url
++                    }
++                }
              }
 -            // An incomplete list keeps the stored chapters, and the next refresh walks the whole list again
 -            val candidates = if (fetchUntilKnown || !chapterList.complete) fetched + chapters else fetched
-+            val candidates = if (fetchUntilKnown) fetched + chapters else fetched
++            val mergeSaved = fetchUntilKnown || (verifyCoverage && knownIds.isNotEmpty() && chapterList.usedSaved)
++            val candidates = if (mergeSaved) fetched + chapters else fetched
              selectChapters(candidates, deduplicateChapters, scanlatorBlacklist).also { selected ->
                  selected.firstOrNull()?.apply {
                      memo = buildJsonObject {
-@@ -475,7 +459,8 @@ abstract class Comix :
+@@ -475,7 +478,8 @@ abstract class Comix :
                          put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
                          put(CHAPTER_LIST_BLACKLIST_MEMO, blacklistSignature)
                          put(CHAPTER_LIST_COMPLETE_MEMO, chapterList.complete)
@@ -4135,7 +4330,7 @@ index b9bc9c66..eacbdec7 100644
                      }
                  }
              }
-@@ -484,7 +469,6 @@ abstract class Comix :
+@@ -484,7 +488,6 @@ abstract class Comix :
          }
          val walked = walkedQueries
          val detail = when {
@@ -4143,7 +4338,7 @@ index b9bc9c66..eacbdec7 100644
              !fetchDetails -> null
              walked != null -> walked.mangaDetail()
              else -> getQueries().mangaDetail()
-@@ -503,9 +487,12 @@ abstract class Comix :
+@@ -503,9 +506,12 @@ abstract class Comix :
      private suspend fun navigateForQueries(url: String): JsonObject {
          val payload = runInWebView(
              url = url,
@@ -4156,7 +4351,7 @@ index b9bc9c66..eacbdec7 100644
                      const raw = document.querySelector('script#initial-data')?.textContent;
                      if (raw) window.$passPayloadName(raw);
                  })();
-@@ -533,6 +520,7 @@ abstract class Comix :
+@@ -533,6 +539,7 @@ abstract class Comix :
      }
  
      private fun parseMangaDetails(detail: Manga): SManga = detail.toSManga(
@@ -4164,7 +4359,7 @@ index b9bc9c66..eacbdec7 100644
          preferences.posterQuality(),
          preferences.alternativeNamesInDescription(),
          preferences.scorePosition(),
-@@ -552,7 +540,7 @@ abstract class Comix :
+@@ -552,7 +559,7 @@ abstract class Comix :
              ?: return emptyList()
  
          return related.parseAs<SearchResponse.Items>().items.map {
@@ -4173,22 +4368,29 @@ index b9bc9c66..eacbdec7 100644
          }
      }
  
-@@ -570,14 +558,50 @@ abstract class Comix :
+@@ -568,16 +575,59 @@ abstract class Comix :
+     private suspend fun getWebViewChapterList(
+         manga: SManga,
          knownIds: List<Int>,
++        verifyCoverage: Boolean,
      ): ChapterList {
          val mangaId = manga.url.removePrefix("/").substringBefore('-')
 -        val payload = runInWebView(getMangaUrl(manga), { it.isChapterListRequest() }) { passPayloadName, _, touchName ->
-+        val resume = readChapterListResume(mangaId)
-+        val payload = runInWebView(
-+            url = getMangaUrl(manga),
-+            operation = "chapter list",
-+            isDataRequest = { it.isChapterListRequest() },
-+            onProgress = { saveChapterListResume(mangaId, it) },
-+        ) { passPayloadName, _, progressName ->
-             "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
-                 "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
+-            "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
+-                "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
 -                "$MAX_CHAPTER_PAGES, window.$touchName, window.$passPayloadName);"
-+                "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
++        val payload = chapterRefreshQueue.load(getMangaUrl(manga).toHttpUrl()) { address ->
++            val resume = if (knownIds.isEmpty() || verifyCoverage) readChapterListResume(mangaId) else null
++            runInWebView(
++                url = address.toString(),
++                operation = "chapter list",
++                isDataRequest = { it.isChapterListRequest() },
++                onProgress = { saveChapterListResume(mangaId, it) },
++            ) { passPayloadName, _, progressName ->
++                "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
++                    "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
++                    "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume, $verifyCoverage);"
++            }
          }
          return payload.parseAs<ChapterList>()
      }
@@ -4199,6 +4401,10 @@ index b9bc9c66..eacbdec7 100644
 +                ?.takeIf { it.toByteArray().size <= MAX_CHAPTER_LIST_RESUME_BYTES }
 +                ?: return@synchronized null
 +            val resume = state.parseAs<JsonObject>()
++            val savedAt = (resume["savedAt"] as? JsonPrimitive)?.longOrNull
++            if (savedAt != null && System.currentTimeMillis() - savedAt !in 0L until 300_000L) {
++                return@synchronized null
++            }
 +            saveChapterListResume(mangaId, state)
 +            resume
 +        }
@@ -4226,7 +4432,7 @@ index b9bc9c66..eacbdec7 100644
      private fun selectChapters(
          allChapters: List<SChapter>,
          shouldDeduplicate: Boolean,
-@@ -653,11 +677,29 @@ abstract class Comix :
+@@ -653,11 +703,29 @@ abstract class Comix :
  
      override suspend fun getPageList(chapter: SChapter): List<Page> {
          val chapterId = chapter.chapterId() ?: throw Exception("Could not find the chapter id")
@@ -4260,7 +4466,7 @@ index b9bc9c66..eacbdec7 100644
      }
  
      private fun buildPages(pages: ChapterPages): List<Page> {
-@@ -682,15 +724,17 @@ abstract class Comix :
+@@ -682,16 +750,24 @@ abstract class Comix :
      @OptIn(NativeWebViewApi::class)
      private suspend fun runInWebView(
          url: String,
@@ -4271,33 +4477,51 @@ index b9bc9c66..eacbdec7 100644
 +        onProgress: (String) -> Unit = {},
 +        pageScript: (passPayloadName: String, rejectName: String, progressName: String) -> String = { _, _, _ -> "" },
      ): String {
-         val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
-         val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
+-        val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
+-        val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
 -        val dataRequests = AtomicInteger()
 -        val (bridgeName, errorBridgeName, passPayloadName, rejectName) = List(4) { randomName() }
 -        val (touchBridgeName, touchName) = List(2) { randomName() }
++        val chapterList = operation == "chapter list"
++        val waitSeconds = when {
++            chapterList -> CHAPTER_LIST_IDLE_SECONDS
++            isDataRequest != null -> DATA_REQUEST_WAIT_SECONDS
++            else -> WEBVIEW_TIMEOUT_SECONDS
++        }
 +        // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
 +        val requestedPage = AtomicInteger(-1)
 +        val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
          return runWebView(timeout = Duration.INFINITE) {
++            val timeoutDeadline = AtomicLong(Long.MAX_VALUE)
++            val canRetry = AtomicBoolean(chapterList)
              userAgent = headers["User-Agent"].orEmpty()
              blockImages = true
-@@ -701,7 +745,7 @@ abstract class Comix :
+ 
+@@ -701,7 +777,10 @@ abstract class Comix :
                      ?: return@interceptRequest emptyResponse
                  if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
                  // The solver's own request for this path reads the site's page
 -                val isFrameLoad = request.requestHeaders["Accept"].orEmpty().contains("text/html")
 +                val isFrameLoad = isHtmlRequest(request.requestHeaders)
++                if (requestUrl.encodedPath.startsWith("/@waf/") || requestUrl.host == "challenges.cloudflare.com") {
++                    canRetry.set(false)
++                }
                  if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isFrameLoad) {
                      if (!preferences.solveCaptchas()) {
                          reject(Exception("Open in WebView to solve the captcha, or turn on \"Solve captchas\" in extension settings"))
-@@ -711,13 +755,15 @@ abstract class Comix :
+@@ -711,13 +790,20 @@ abstract class Comix :
                      return@interceptRequest WebResourceResponse("text/html", "utf-8", page.byteInputStream())
                  }
                  val isData = isDataRequest?.invoke(requestUrl) == true
 -                if (isData) dataRequests.incrementAndGet()
+-                if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
 +                if (isData) requestedPage.compareAndSet(-1, 0)
-                 if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
++                if (requestUrl.isChapterListRequest()) {
++                    // Only two list browsers can contend here. Keep native pacing for
++                    // overlapping archive pages without charging this wait as network time.
++                    if (isData) timeoutDeadline.set(System.nanoTime() + (waitSeconds + 5L).seconds.inWholeNanoseconds)
++                    chapterListPacer.waitForSlot()
++                }
                  if (isData || requestUrl.encodedPath.startsWith(WAF_PATH)) {
                      timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
                  }
@@ -4308,7 +4532,7 @@ index b9bc9c66..eacbdec7 100644
                      requestUrl.host == "comix.to" ||
                      requestUrl.host.endsWith(".comix.to") ||
                      requestUrl.host == "comix.ws" ||
-@@ -728,15 +774,16 @@ abstract class Comix :
+@@ -728,15 +814,16 @@ abstract class Comix :
  
              jsBridge(bridgeName) { resolve(it) }
              jsBridge(errorBridgeName) { reject(Exception(it)) }
@@ -4332,7 +4556,7 @@ index b9bc9c66..eacbdec7 100644
              // Refuse the site's first-tap ad window
              withNativeWebView { it.settings.setSupportMultipleWindows(true) }
  
-@@ -747,12 +794,7 @@ abstract class Comix :
+@@ -747,12 +834,8 @@ abstract class Comix :
              }
              poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
                  if (System.nanoTime() >= timeoutDeadline.get()) {
@@ -4342,11 +4566,12 @@ index b9bc9c66..eacbdec7 100644
 -                        else -> "Nothing read from ${dataRequests.get()} site requests"
 -                    }
 -                    reject(Exception(message))
-+                    reject(Exception(timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())))
++                    val message = timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())
++                    reject(if (canRetry.get()) ChapterListStall(message) else IOException(message))
                  } else if (captureScript != null) {
                      evaluateJs(captureScript)
                  }
-@@ -760,6 +802,7 @@ abstract class Comix :
+@@ -760,6 +843,7 @@ abstract class Comix :
  
              // The site's current build flags foreign inline head scripts, so inject with no element left behind
              val startFlagName = "window.${randomName()}"
@@ -4354,7 +4579,7 @@ index b9bc9c66..eacbdec7 100644
              val bootstrapScript = """
                  (() => {
                  if (window.top !== window || $startFlagName) return;
-@@ -768,21 +811,38 @@ abstract class Comix :
+@@ -768,21 +852,57 @@ abstract class Comix :
                  try { localStorage.setItem("__pu1", "[" + Date.now() + "]"); } catch (e) {}
                  window.$passPayloadName = payload => window.$bridgeName.post(payload);
                  window.$rejectName = message => window.$errorBridgeName.post(message);
@@ -4366,7 +4591,26 @@ index b9bc9c66..eacbdec7 100644
                  })();
              """.trimIndent()
 -            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin))
-+            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
++            val origins = setOf(siteOrigin, "https://comix.li")
++            injectAtDocumentStart(bootstrapScript, origins)
++            if (chapterList) {
++                // Starting after the site has already loaded misses the request client.
++                // Only report a missed startup on a real title document, never an error page.
++                onPageFinished { finished ->
++                    val current = finished.toHttpUrlOrNull()
++                    if (current != null && current.isHttps && current.port == 443 &&
++                        ("https://" + current.host) in origins && current.pathSegments.firstOrNull() == "title" &&
++                        requestedPage.get() <= 0
++                    ) {
++                        evaluateJs("!$startFlagName && !!document.querySelector('script#initial-data')") { missed ->
++                            if (missed == "true" && canRetry.get() && requestedPage.get() <= 0) {
++                                reject(ChapterListStall("Chapter list did not start on ${current.host}. Refresh to retry."))
++                            }
++                        }
++                    }
++                }
++            }
++            timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
              loadUrl(url)
          }
      }
@@ -4396,7 +4640,7 @@ index b9bc9c66..eacbdec7 100644
      private fun HttpUrl.isChapterPagesRequest(): Boolean = pathSegments.size == 4 &&
          pathSegments[0] == "api" &&
          pathSegments[1] == "v1" &&
-@@ -844,7 +904,7 @@ abstract class Comix :
+@@ -844,7 +964,7 @@ abstract class Comix :
          MultiSelectListPreference(screen.context).apply {
              key = PREF_DEFAULT_DEMOGRAPHICS
              title = "Default demographics"
@@ -4405,7 +4649,7 @@ index b9bc9c66..eacbdec7 100644
                  "results. The Demographic filter in search overrides this."
              entries = Filters.getDemographics().map { it.first }.toTypedArray()
              entryValues = Filters.getDemographics().map { it.second }.toTypedArray()
-@@ -941,7 +1001,7 @@ abstract class Comix :
+@@ -941,7 +1061,7 @@ abstract class Comix :
  
      private fun SharedPreferences.defaultDemographics(): Set<String> {
          val all = Filters.getDemographics().map { it.second }.toSet()
@@ -4414,7 +4658,7 @@ index b9bc9c66..eacbdec7 100644
      }
  
      private fun SharedPreferences.blockedGenres(): Set<String> = getStringSet(PREF_BLOCKED_GENRES, emptySet()) ?: emptySet()
-@@ -976,10 +1036,14 @@ abstract class Comix :
+@@ -976,10 +1096,16 @@ abstract class Comix :
  
          private const val DEFAULT_CONTENT_RATING = "suggestive"
          private const val WEBVIEW_TIMEOUT_SECONDS = 120L
@@ -4427,11 +4671,13 @@ index b9bc9c66..eacbdec7 100644
 +        private const val CHAPTER_LIST_RESUME_ORDER = "chapterListResumeOrder"
 +        private const val MAX_CHAPTER_LIST_RESUMES = 8
 +        private const val MAX_CHAPTER_LIST_RESUME_BYTES = 1024 * 1024
++        private const val CHAPTER_LIST_IDLE_SECONDS = 15L
++        private val chapterRefreshQueue = ChapterRefreshQueue()
          private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
          private const val OFFICIAL_GROUP_ID = 10702
          private const val TAG_ID_CACHE_SIZE = 50
 diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
-index 2e3126a7..5e24688d 100644
+index 2e3126a7..3dbe775a 100644
 --- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 +++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
 @@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
@@ -4519,7 +4765,15 @@ index 2e3126a7..5e24688d 100644
      }
  
      private fun buildExtraInfo(): List<String> = buildList {
-@@ -325,11 +332,23 @@ class ChapterPages(
+@@ -269,6 +276,7 @@ class ChapterList(
+     val complete: Boolean,
+     val error: String? = null,
+     val queries: JsonObject? = null,
++    val usedSaved: Boolean = false,
+ )
+ 
+ @Serializable
+@@ -325,11 +333,23 @@ class ChapterPages(
      val items: List<PageDto>,
      private val alt: List<String>? = null,
      private val node: String? = null,

@@ -6,6 +6,7 @@ const source = fs.readFileSync(`${__dirname}/../src/en/comix/assets/chapter_list
 const comicK = fs.readFileSync(`${__dirname}/../src/en/comickreader/assets/chapter_list.js`, 'utf8');
 async function read({
     script = source,
+    verifyCoverage = false,
     readyState = 'complete',
     total = 243,
     known = [],
@@ -66,6 +67,7 @@ async function read({
             }
         },
         noGet,
+        verifyCoverage,
         resume,
     });
     vm.runInContext(`
@@ -79,12 +81,48 @@ async function read({
     `, context);
     const result = await new Promise(resolve => {
         context.pass = payload => resolve(JSON.parse(payload));
-        vm.runInContext(`(${script})(siteApi,known,'abc','/title/abc-',maxPages,pass,progress,resume)`, context);
+        vm.runInContext(`(${script})(siteApi,known,'abc','/title/abc-',maxPages,pass,progress,resume,verifyCoverage)`, context);
     });
     return { result, requests, delays, progress, checkpoints, events, pageNumbers };
 }
 
 const archive = Array.from({ length: 243 }, (_, i) => i + 1);
+test('Comix verifies coverage without memo before reusing a restored list', async () => {
+    const { result, requests } = await read({ known: archive.slice(4), verifyCoverage: true });
+    assert.deepEqual(requests, [1]);
+    assert.equal(result.complete, true);
+    assert.equal(result.usedSaved, true);
+    assert.deepEqual(result.chapters.map(c => c.id), archive.slice(0, 100));
+});
+test('Comix checks the entire archive when a restored list has an older gap', async () => {
+    const { result, requests } = await read({ known: archive.filter(id => id !== 217), verifyCoverage: true });
+    assert.deepEqual(requests, [1, 2, 3]);
+    assert.equal(result.complete, true);
+    assert.equal(result.usedSaved, false);
+    assert.deepEqual(result.chapters.map(c => c.id), archive);
+});
+test('Comix uses the live short list when saved chapters have disappeared', async () => {
+    const { result, requests } = await read({ total: 80, known: archive, verifyCoverage: true });
+    assert.deepEqual(requests, [1]);
+    assert.equal(result.complete, true);
+    assert.equal(result.usedSaved, false);
+    assert.deepEqual(result.chapters.map(c => c.id), archive.slice(0, 80));
+});
+for (const [name, script] of [['Comix', source], ['ComicK', comicK]]) {
+    test(name + ' rechecks the first page and resumes a failed fourth page without duplicates', async () => {
+        const options = { script, total: 421 };
+        const failed = await read({ ...options, failPage: 4 });
+        assert.equal(failed.result.complete, false);
+        const resume = failed.checkpoints.at(-1);
+        assert.equal(resume.nextPage, 4);
+        assert.equal(resume.chapters.length, 300);
+        const { result, requests } = await read({ ...options, clock: 30000, resume });
+        assert.deepEqual(requests, [1, 4, 5]);
+        assert.equal(result.complete, true);
+        assert.equal(result.chapters.length, 421);
+        assert.equal(new Set(result.chapters.map(c => c.id)).size, 421);
+    });
+}
 test('ComicK stops after one page if the new groups and saved IDs cover the archive', async () => {
     const { result, requests } = await read({ script: comicK, known: archive.slice(4) });
     assert.deepEqual(requests, [1]);

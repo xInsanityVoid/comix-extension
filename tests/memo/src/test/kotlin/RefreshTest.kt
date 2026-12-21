@@ -29,6 +29,66 @@ class RefreshTest {
         return checkNotNull(completion) { "The test host unexpectedly suspended" }.getOrThrow()
     }
 
+    private fun restored(id: Int, title: String = "0080d-old-slug") =
+        SChapter(id.toFloat(), JsonObject(emptyMap()), date_upload = 1234L, url = "title/$title/$id-chapter-$id")
+
+    @Test fun `without memo only confirmed coverage merges saved chapters and keeps the original URLs`() {
+        val overlap = restored(15)
+        val older = restored(14, "0080d")
+        val host = RefreshHarness().apply {
+            nextChapterList = ChapterList(listOf(Chapter(16f), Chapter(15f, 9999L)), true, usedSaved = true)
+        }
+        val update = runSuspend { host.fetchMangaUpdate(manga, listOf(overlap, older), false, true) }
+        assertTrue(host.verifiedCoverage)
+        assertEquals(listOf(15, 14), host.requestedKnownIds)
+        val unique = update.chapters.distinctBy { it.url }
+        assertEquals(listOf(16, 15, 14), unique.map { it.id })
+        assertEquals("title/0080d-old-slug/15-chapter-15", unique[1].url)
+        assertEquals(1234L, unique[1].date_upload)
+        assertSame(older, unique.last())
+    }
+
+    @Test fun `a complete live list without saved coverage removes stale entries`() {
+        val host = RefreshHarness().apply {
+            nextChapterList = ChapterList(listOf(Chapter(15f)), true, usedSaved = false)
+        }
+        val update = runSuspend { host.fetchMangaUpdate(manga, listOf(restored(15), restored(14)), false, true) }
+        assertTrue(host.verifiedCoverage)
+        assertEquals(listOf(15), update.chapters.map { it.id })
+        assertEquals("title/0080d-old-slug/15-chapter-15", update.chapters.single().url)
+    }
+
+    @Test fun `an interrupted coverage check cannot return old chapters as a successful refresh`() {
+        val old = restored(15)
+        val originalMemo = old.memo
+        val host = RefreshHarness().apply {
+            nextChapterList = ChapterList(listOf(Chapter(16f)), false, "HTTP 502")
+        }
+        val failure = assertThrows(Exception::class.java) {
+            runSuspend { host.fetchMangaUpdate(manga, listOf(old), false, true) }
+        }
+        assertTrue(host.verifiedCoverage)
+        assertEquals("HTTP 502", failure.message)
+        assertEquals(0, host.selectionCalls)
+        assertSame(originalMemo, old.memo)
+    }
+
+    @Test fun `without memo filters and foreign titles require a fresh list`() {
+        for (reason in listOf("disabled", "deduplication", "blacklist", "foreign")) {
+            val saved = if (reason == "foreign") restored(15, "0080dx") else restored(15)
+            val host = RefreshHarness().apply {
+                preferences.faster = reason != "disabled"
+                preferences.deduplicate = reason == "deduplication"
+                if (reason == "blacklist") preferences.blacklist = setOf("hidden group")
+                nextChapterList = ChapterList(listOf(Chapter(16f)), true)
+            }
+            val update = runSuspend { host.fetchMangaUpdate(manga, listOf(saved), false, true) }
+            assertFalse(reason, host.verifiedCoverage)
+            assertTrue(reason, host.requestedKnownIds.isEmpty())
+            assertEquals(reason, listOf(16), update.chapters.map { it.id })
+        }
+    }
+
     @Test fun `discovery failure is an error for an existing library without mutating it`() {
         val chapter = stored()
         val originalMemo = chapter.memo

@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ResumeTest {
+    @Test fun `expired and future checkpoints are discarded before resuming`() {
+        val cache = ResumeHarness()
+        val now = System.currentTimeMillis()
+        cache.save("abc", """{"savedAt":${now - 360_000L}}""")
+        assertNull(cache.read("abc"))
+        cache.save("abc", """{"savedAt":${now + 60_000L}}""")
+        assertNull(cache.read("abc"))
+        cache.save("abc", """{"savedAt":$now}""")
+        assertNotNull(cache.read("abc"))
+    }
+
     @Test fun `checkpoint survives recreating the source`() {
         val first = ResumeHarness()
         first.save("vwk5z", """{"mangaId":"vwk5z","nextPage":16} """.trim())

@@ -24,6 +24,8 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.runWebView
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.CacheControl
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -38,6 +40,7 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
@@ -393,16 +396,18 @@ abstract class ComicK :
         knownIds: List<Int>,
     ): ChapterList {
         val mangaId = manga.url.removePrefix("/").substringBefore('-')
-        val resume = readChapterListResume(mangaId)
-        val payload = runInWebView(
-            url = "$baseUrl/title/$mangaId",
-            operation = "chapter list",
-            isDataRequest = { it.isChapterListRequest() },
-            onProgress = { saveChapterListResume(mangaId, it) },
-        ) { passPayloadName, _, progressName ->
-            "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
-                "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
-                "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
+        val payload = chapterRefreshQueue.load("$baseUrl/title/$mangaId".toHttpUrl()) { address ->
+            val resume = if (knownIds.isEmpty()) readChapterListResume(mangaId) else null
+            runInWebView(
+                url = address.toString(),
+                operation = "chapter list",
+                isDataRequest = { it.isChapterListRequest() },
+                onProgress = { saveChapterListResume(mangaId, it) },
+            ) { passPayloadName, _, progressName ->
+                "(${asset("chapter_list.js")})(${asset("site_api.js")}, " +
+                    "${knownIds.joinToString(",", "[", "]")}, ${JSONObject.quote(mangaId)}, ${JSONObject.quote("/title/$mangaId-")}, " +
+                    "$MAX_CHAPTER_PAGES, window.$passPayloadName, (state, page) => window.$progressName.post(state || String(page)), $resume);"
+            }
         }
         return payload.parseAs<ChapterList>()
     }
@@ -413,6 +418,10 @@ abstract class ComicK :
                 ?.takeIf { it.toByteArray().size <= MAX_CHAPTER_LIST_RESUME_BYTES }
                 ?: return@synchronized null
             val resume = state.parseAs<JsonObject>()
+            val savedAt = (resume["savedAt"] as? JsonPrimitive)?.longOrNull
+            if (savedAt != null && System.currentTimeMillis() - savedAt !in 0L until 300_000L) {
+                return@synchronized null
+            }
             saveChapterListResume(mangaId, state)
             resume
         }
@@ -506,12 +515,18 @@ abstract class ComicK :
         onProgress: (String) -> Unit = {},
         pageScript: (passPayloadName: String, rejectName: String, progressName: String) -> String = { _, _, _ -> "" },
     ): String {
-        val waitSeconds = if (isDataRequest != null) DATA_REQUEST_WAIT_SECONDS else WEBVIEW_TIMEOUT_SECONDS
-        val timeoutDeadline = AtomicLong(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
+        val chapterList = operation == "chapter list"
+        val waitSeconds = when {
+            chapterList -> CHAPTER_LIST_IDLE_SECONDS
+            isDataRequest != null -> DATA_REQUEST_WAIT_SECONDS
+            else -> WEBVIEW_TIMEOUT_SECONDS
+        }
         // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
         val requestedPage = AtomicInteger(-1)
         val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
         return runWebView(timeout = Duration.INFINITE) {
+            val timeoutDeadline = AtomicLong(Long.MAX_VALUE)
+            val canRetry = AtomicBoolean(chapterList)
             userAgent = headers["User-Agent"].orEmpty()
             blockImages = true
 
@@ -520,13 +535,21 @@ abstract class ComicK :
                 val requestUrl = request.url?.toString()?.toHttpUrlOrNull()
                     ?: return@interceptRequest emptyResponse
                 if (UNUSED_SITE_PATHS.any(requestUrl.encodedPath::startsWith)) return@interceptRequest emptyResponse
+                if (requestUrl.encodedPath.startsWith("/@waf/") || requestUrl.host == "challenges.cloudflare.com") {
+                    canRetry.set(false)
+                }
                 if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isHtmlRequest(request.requestHeaders)) {
                     reject(Exception("Open $baseUrl in WebView to complete verification, then refresh."))
                     return@interceptRequest emptyResponse
                 }
                 val isData = isDataRequest?.invoke(requestUrl) == true
                 if (isData) requestedPage.compareAndSet(-1, 0)
-                if (requestUrl.isChapterListRequest()) chapterListPacer.waitForSlot()
+                if (requestUrl.isChapterListRequest()) {
+                    // Only two list browsers can contend here. Keep native pacing for
+                    // overlapping archive pages without charging this wait as network time.
+                    if (isData) timeoutDeadline.set(System.nanoTime() + (waitSeconds + 5L).seconds.inWholeNanoseconds)
+                    chapterListPacer.waitForSlot()
+                }
                 if (isData) {
                     timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
                 }
@@ -564,7 +587,8 @@ abstract class ComicK :
             }
             poll(SCRIPT_RETRY_INTERVAL_MS.milliseconds) {
                 if (System.nanoTime() >= timeoutDeadline.get()) {
-                    reject(Exception(timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())))
+                    val message = timeoutMessage(operation, url.toHttpUrl().host, requestedPage.get())
+                    reject(if (canRetry.get()) ChapterListStall(message) else IOException(message))
                 } else if (captureScript != null) {
                     evaluateJs(captureScript)
                 }
@@ -586,7 +610,26 @@ abstract class ComicK :
                 ${pageScript(passPayloadName, rejectName, progressName)}
                 })();
             """.trimIndent()
-            injectAtDocumentStart(bootstrapScript, setOf(siteOrigin, "https://comix.li"))
+            val origins = setOf(siteOrigin, "https://comix.li")
+            injectAtDocumentStart(bootstrapScript, origins)
+            if (chapterList) {
+                // Starting after the site has already loaded misses the request client.
+                // Only report a missed startup on a real title document, never an error page.
+                onPageFinished { finished ->
+                    val current = finished.toHttpUrlOrNull()
+                    if (current != null && current.isHttps && current.port == 443 &&
+                        ("https://" + current.host) in origins && current.pathSegments.firstOrNull() == "title" &&
+                        requestedPage.get() <= 0
+                    ) {
+                        evaluateJs("!$startFlagName && !!document.querySelector('script#initial-data')") { missed ->
+                            if (missed == "true" && canRetry.get() && requestedPage.get() <= 0) {
+                                reject(ChapterListStall("Chapter list did not start on ${current.host}. Refresh to retry."))
+                            }
+                        }
+                    }
+                }
+            }
+            timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
             loadUrl(url)
         }
     }
@@ -670,6 +713,8 @@ abstract class ComicK :
         private const val CHAPTER_LIST_RESUME_ORDER = "chapterListResumeOrder"
         private const val MAX_CHAPTER_LIST_RESUMES = 8
         private const val MAX_CHAPTER_LIST_RESUME_BYTES = 1024 * 1024
+        private const val CHAPTER_LIST_IDLE_SECONDS = 15L
+        private val chapterRefreshQueue = ChapterRefreshQueue()
         private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
         private val SCRAMBLE_PATH_FALLBACK_REGEX = Regex("/(?:i5|s?i+)/")
         private val SERVER_ERROR_CODES = setOf(502, 503, 522, 523)

@@ -29,6 +29,7 @@ class ChapterList(
     val complete: Boolean,
     val error: String? = null,
     val queries: JsonObject? = null,
+    val usedSaved: Boolean = false,
 )
 
 class Chapter(val number: Float, val date: Long = 0L, val id: Int = number.toInt()) {
@@ -47,6 +48,7 @@ abstract class RefreshHost {
     lateinit var nextChapterList: ChapterList
     var nextChapterError: Exception? = null
     var chapterRequests = 0
+    var verifiedCoverage = false
     var requestedKnownIds = emptyList<Int>()
     var detailNavigations = 0
     var cachedQueryWrites = 0
@@ -76,7 +78,8 @@ abstract class RefreshHost {
         return parsedManga
     }
 
-    protected suspend fun getWebViewChapterList(manga: SManga, knownIds: List<Int>): ChapterList {
+    protected suspend fun getWebViewChapterList(manga: SManga, knownIds: List<Int>, verifyCoverage: Boolean): ChapterList {
+        verifiedCoverage = verifyCoverage
         chapterRequests++
         requestedKnownIds = knownIds
         nextChapterError?.let { throw it }

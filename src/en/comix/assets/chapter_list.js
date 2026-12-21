@@ -1,5 +1,5 @@
 // Read chapter lists using the same site GET client as the chapter reader.
-(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null) => {
+(siteApi, knownIds, mangaId, chapterPath, maxPages, pass, progress = () => {}, resume = null, verifyCoverage = false) => {
     const PAGE_SIZE = 100;
     const known = new Set(knownIds);
     const chapters = [];
@@ -17,7 +17,7 @@
         try { return JSON.parse(document.querySelector("script#initial-data")?.textContent || "null")?.queries || null; }
         catch (e) { return null; }
     };
-    const finish = (complete, error) => pass(JSON.stringify({ chapters, complete, error, queries: queries() }));
+    const finish = (complete, error, usedSaved = false) => pass(JSON.stringify({ chapters, complete, error, usedSaved, queries: queries() }));
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     let requested = false;
     const readPage = async (get, page) => {
@@ -60,6 +60,12 @@
         };
         const first = await readPage(get, 1);
         add(first);
+        if (verifyCoverage) {
+            // Without the saved settings marker an overlap alone is insufficient.
+            if (ids.size < meta.total && first.items.some(item => known.has(item.id)) &&
+                new Set([...known, ...ids]).size === meta.total) return finish(true, null, true);
+            known.clear();
+        }
         if (first.items.some((item) => known.has(item.id))) return finish(true);
 
         // A reader can cancel the request before its full walk completes. Recheck page one before

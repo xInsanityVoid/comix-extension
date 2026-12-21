@@ -276,6 +276,7 @@ class ChapterList(
     val complete: Boolean,
     val error: String? = null,
     val queries: JsonObject? = null,
+    val usedSaved: Boolean = false,
 )
 
 @Serializable
