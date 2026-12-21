@@ -11,13 +11,13 @@
         "name": "Comix",
         "packageName": "eu.kanade.tachiyomi.extension.en.comix",
         "resources": {
-          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comix-v1.6.73.apk",
+          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comix-v1.6.74.apk",
           "iconUrl": "https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/icon/comix.png",
-          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.73/tachiyomi-en.comix-v1.6.73.jar"
+          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comix-v1.6.74.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106073",
-        "versionName": "1.6.73",
+        "versionCode": "106074",
+        "versionName": "1.6.74",
         "contentWarning": "CONTENT_WARNING_MIXED",
         "sources": [
           {
@@ -36,13 +36,13 @@
         "name": "ComicK",
         "packageName": "eu.kanade.tachiyomi.extension.en.comickreader",
         "resources": {
-          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.2/tachiyomi-en.comickreader-v1.6.2.apk",
+          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.apk",
           "iconUrl": "https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/icon/comickreader.png",
-          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.2/tachiyomi-en.comickreader-v1.6.2.jar"
+          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106002",
-        "versionName": "1.6.2",
+        "versionCode": "106003",
+        "versionName": "1.6.3",
         "contentWarning": "CONTENT_WARNING_MIXED",
         "sources": [
           {
