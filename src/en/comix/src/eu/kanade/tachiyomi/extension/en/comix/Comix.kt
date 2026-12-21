@@ -179,53 +179,66 @@ abstract class Comix :
             addQueryParameter("page", page.toString())
             applyPreferenceFilters()
         }.build()
-        return getMangaListFromBrowse(url)
+        return getMangaListFromBrowse(url).toMangasPage()
     }
 
-    private suspend fun getMangaListFromBrowse(url: HttpUrl): MangasPage {
-        val expectedKeyword = JSONObject.quote(url.queryParameter("q").orEmpty())
+    private suspend fun getMangaListFromBrowse(url: HttpUrl): SearchResponse.Items {
+        val browseUrl = url.joinBrowseParameters().toString()
+        val expectedUrl = JSONObject.quote(browseUrl)
         val searchResponse = runInWebView(
-            url = url.joinBrowseParameters().toString(),
+            url = browseUrl,
             operation = "browse results",
             buildScript = { passPayloadName ->
                 """
                     (function () {
-                        const payloadKey = '__comixBrowsePayload';
-                        const expectedKeyword = $expectedKeyword;
-                        const capture = (parsed, allowEmpty = false) => {
-                            try {
-                                if (parsed && Array.isArray(parsed.items)) {
-                                    parsed = { result: parsed };
-                                }
-                                if (
-                                    parsed &&
-                                    parsed.result &&
-                                    Array.isArray(parsed.result.items) &&
-                                    (allowEmpty || parsed.result.items.length > 0)
-                                ) {
-                                    window[payloadKey] = JSON.stringify(parsed);
-                                    window.$passPayloadName(window[payloadKey]);
-                                    return true;
-                                }
-                            } catch (e) {}
-                            return false;
+                        const expected = new URL($expectedUrl).searchParams;
+                        const page = Number(expected.get('page') || 1);
+                        const [sort, direction] = (expected.get('sort') || '').split(':');
+                        const matches = (keyword, number, order, values) => {
+                            if ((keyword || '') !== (expected.get('q') || '') || Number(number || 1) !== page) return false;
+                            if (sort && order !== direction) return false;
+                            // The site expands comma-separated browse filters into repeated API parameters.
+                            return ['types', 'content_rating', 'genres_ex'].every(name => {
+                                const selected = expected.get(name);
+                                if (!selected && name === 'content_rating') return true;
+                                const wanted = selected ? selected.split(',').sort().join(',') : '';
+                                return wanted === values(name).map(String).sort().join(',');
+                            });
                         };
-
-                        if (window[payloadKey]) return window[payloadKey];
-
+                        const deliver = () => {
+                            if (!window.__comixBrowseSent && typeof window.$passPayloadName === 'function') {
+                                window.$passPayloadName(window.__comixBrowsePayload);
+                                window.__comixBrowseSent = true;
+                            }
+                        };
+                        const capture = parsed => {
+                            const result = parsed?.result || parsed;
+                            if (!Array.isArray(result?.items)) return;
+                            const actualPage = result.meta?.page ?? result.pagination?.page;
+                            if (actualPage != null && Number(actualPage) !== page) return;
+                            if (!window.__comixBrowsePayload) window.__comixBrowsePayload = JSON.stringify({result});
+                            deliver();
+                        };
+                        // A navigation callback may install capture before the native bridge is ready.
+                        if (window.__comixBrowsePayload) return deliver();
                         try {
                             const raw = document.querySelector('script#initial-data')?.textContent;
                             const queries = raw && JSON.parse(raw).queries;
-                            if (queries) Object.values(queries).some(capture);
+                            for (const [key, value] of Object.entries(queries || {})) {
+                                if (!key.startsWith('["manga","list",')) continue;
+                                const params = JSON.parse(key)[2];
+                                if (!params.scope && matches(params.keyword, params.page, params.order?.[sort], name => params[name] || [])) {
+                                    capture(value);
+                                    if (window.__comixBrowsePayload) return;
+                                }
+                            }
                         } catch (e) {}
-
-                        if (window[payloadKey]) return window[payloadKey];
-                        if (window.__comixBrowseCaptureInstalled) return null;
+                        if (window.__comixBrowseCaptureInstalled) return;
                         window.__comixBrowseCaptureInstalled = true;
 
                         const captureText = text => {
                             try {
-                                if (text) capture(JSON.parse(text), true);
+                                if (text) capture(JSON.parse(text));
                             } catch (e) {}
                         };
 
@@ -233,9 +246,9 @@ abstract class Comix :
                             try {
                                 const url = new URL(rawUrl || '', window.location.origin);
                                 if (url.origin !== window.location.origin || url.pathname !== '/api/v1/manga') return false;
-                                if (!expectedKeyword) return true;
-                                // The browse page uses q, but its manga API still sends keyword.
-                                return url.searchParams.get('keyword') === expectedKeyword;
+                                const params = url.searchParams;
+                                return !params.get('scope') && matches(params.get('keyword'), params.get('page'), params.get('order[' + sort + ']'),
+                                    name => params.getAll(name + '[]'));
                             } catch (e) {
                                 return false;
                             }
@@ -267,7 +280,7 @@ abstract class Comix :
                                 try {
                                     if (this.status < 200 || this.status >= 300 || !shouldCaptureUrl(this.__comixBrowseUrl)) return;
                                     if (this.responseType === 'json') {
-                                        capture(this.response, true);
+                                        capture(this.response);
                                     } else if (this.responseType === 'arraybuffer') {
                                         // The site now reads browse JSON as bytes.
                                         const type = this.getResponseHeader('content-type')?.toLowerCase();
@@ -281,27 +294,22 @@ abstract class Comix :
                             });
                             return originalSend.apply(this, arguments);
                         };
-
-                        const originalParse = JSON.parse;
-                        const proxiedParse = new Proxy(originalParse, {
-                            apply(target, thisArg, args) {
-                                const parsed = Reflect.apply(target, thisArg, args);
-                                if (!expectedKeyword) capture(parsed);
-                                return parsed;
-                            }
-                        });
-                        JSON.parse = proxiedParse;
-                        return window[payloadKey] || null;
                     })();
                 """.trimIndent()
             },
         ).parseAs<SearchResponse>()
 
-        val mangaList = searchResponse.result.items.map {
+        return searchResponse.result
+    }
+
+    private fun SearchResponse.Items.toMangasPage(): MangasPage {
+        val mangaList = items.map {
             it.toBasicSManga(baseUrl, preferences.posterQuality())
         }
-        return MangasPage(mangaList, searchResponse.result.hasNextPage())
+        return MangasPage(mangaList, hasNextPage())
     }
+
+    private val latestUpdates = LatestUpdates()
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
@@ -310,7 +318,7 @@ abstract class Comix :
             addQueryParameter("page", page.toString())
             applyPreferenceFilters()
         }.build()
-        return getMangaListFromBrowse(url)
+        return latestUpdates.load(url, ::getMangaListFromBrowse).toMangasPage()
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -351,7 +359,7 @@ abstract class Comix :
                 addQueryParameter("page", page.toString())
             }.build()
 
-        return getMangaListFromBrowse(url)
+        return getMangaListFromBrowse(url).toMangasPage()
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {

@@ -5,12 +5,12 @@ This repository offers two independently installable English extensions for Tach
 | Extension | Version | What it does | Downloads |
 | --- | --- | --- | --- |
 | **ComicK** | 1.6.3 (106003) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.apk) |
-| **Comix** | 1.6.74 (106074) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comix-v1.6.74.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comix-v1.6.74.apk) |
+| **Comix** | 1.6.75 (106075) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.apk) |
 
 ## Install in Tachimanga
 
 1. Refresh your extension repository. If you already use this repository, keep the same URL.
-2. For COMIX library updates, update **Comix to 1.6.74** and retry the failed titles. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
+2. For the updated **Latest** tab, update **Comix to 1.6.75** and reopen **Comix → Latest**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
 3. If you use the combined chapter list, install or update **ComicK 1.6.3** from Extensions. ComicK can run by itself.
 4. For multiple translations, open a series and tap **Scanlators** under the chapter count. Include all groups and turn off **Priority** if it hides other versions. Check [Tachimanga's settings](https://tachimanga.app/docs/changelogs.html) for duplicate skipping during reading.
 
@@ -20,11 +20,17 @@ For a new repository, add this URL in your reader.
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-Both extensions use API 1.6 and the same signing key as earlier independent builds. [Release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.74) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
+Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.74) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
 
 ## Library and chapter choices
 
 Comix keeps its existing source ID. The separate ComicK keeps the source ID and title paths from **ComicK (via COMIX)** in Comix 1.6.72. The obsolete **Comick Multi 1.4.62** has different source IDs. Use [source migration](https://tachimanga.app/help/guides/source-migration.html) for those library entries. Check the replacement title and reading progress before removing anything.
+
+## COMIX Latest
+
+Latest follows the **New** order under [COMIX Latest Updates](https://comix.li/). Each updated series appears once. The extension keeps your content rating, type, genre and demographic settings. To include all types, select every type in the Comix source settings.
+
+COMIX can refresh the general and type-specific lists at different times. When you select a subset of types, the first page also checks the broader list. If it shows additional matching titles ahead of the first filtered title, Latest puts them at the top. The original page stays intact and repeat titles are removed when you scroll to the next page. If the extra check fails or the lists have no clear overlap, Latest keeps the filtered order. Updates can still lag until COMIX lists a title.
 
 ## COMIX library refreshes
 

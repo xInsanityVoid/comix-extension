@@ -156,7 +156,7 @@ val generateMangaHarness = tasks.register("generateMangaHarness") {
     doLast {
         val source = dtoSource.readText().replace("\r\n", "\n")
         val start = source.indexOf("@Serializable\nclass Manga(")
-        val end = source.indexOf("@Serializable\nclass SingleMangaResponse(", start)
+        val end = source.indexOf("@Serializable\nclass ChapterList(", start)
         val termStart = source.indexOf("@Serializable\nclass Term(")
         val termEnd = source.indexOf("@Serializable\nclass TagSearchResponse(", termStart)
         check(start >= 0 && end > start && termStart >= 0 && termEnd > termStart)
@@ -182,7 +182,7 @@ kotlin {
     jvmToolchain(21)
     sourceSets.main {
         kotlin.setSrcDirs(listOf("stubs", comixSourceDir.get(), comicKSourceDir, layout.buildDirectory.dir("generated/refresh"), layout.buildDirectory.dir("generated/resume"), layout.buildDirectory.dir("generated/routing"), layout.buildDirectory.dir("generated/pages"), layout.buildDirectory.dir("generated/image"), layout.buildDirectory.dir("generated/tags"), layout.buildDirectory.dir("generated/manga")))
-        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/ChapterRefreshQueue.kt", "**/ComicKCatalog.kt", "**/KomaScans.kt", "**/ChapterProvider.kt", "**/Scanlator.kt", "**/MangaRead.kt", "**/MangaDex.kt", "**/Webtoon.kt", "**/ReaderModels.kt", "**/Date.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
+        kotlin.include("**/SChapter.kt", "**/ChapterListMemo.kt", "**/ChapterRefreshQueue.kt", "**/LatestUpdates.kt", "**/ComicKCatalog.kt", "**/KomaScans.kt", "**/ChapterProvider.kt", "**/Scanlator.kt", "**/MangaRead.kt", "**/MangaDex.kt", "**/Webtoon.kt", "**/ReaderModels.kt", "**/Date.kt", "**/RefreshHost.kt", "**/RefreshHarness.kt", "**/ResumePreferences.kt", "**/ResumeHarness.kt", "**/RoutingHarness.kt", "**/ChapterPages.kt", "**/ImageHarness.kt", "**/Page.kt", "**/TagSearchResponse.kt", "**/Filters.kt", "**/Filter.kt", "**/FilterList.kt", "**/Manga.kt")
     }
 }
 tasks.named("compileKotlin") { dependsOn(generateRefreshHarness, generateResumeHarness, generateRoutingHarness, generatePagesHarness, generateImageHarness, generateTagsHarness, generateMangaHarness) }

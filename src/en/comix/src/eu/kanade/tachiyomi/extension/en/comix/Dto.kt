@@ -44,7 +44,7 @@ class Manga(
     private val altTitles: List<String> = emptyList(),
     @SerialName("alt_titles") private val altTitlesOld: List<String> = emptyList(),
     private val synopsis: String? = null,
-    private val type: String = "",
+    val type: String = "",
     private val poster: Poster? = null,
     private val status: String = "",
     private val contentRating: String = "safe",
@@ -262,6 +262,8 @@ class SearchResponse(
         private val meta: Meta? = null,
         private val pagination: Pagination? = null,
     ) {
+        fun withItems(rows: List<Manga>) = Items(rows, meta, pagination)
+
         fun hasNextPage(): Boolean = when {
             meta != null -> meta.page < meta.actualLastPage
             pagination != null -> pagination.page < pagination.actualLastPage
