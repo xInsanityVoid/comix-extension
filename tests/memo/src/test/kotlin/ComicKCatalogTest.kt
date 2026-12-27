@@ -124,7 +124,7 @@ class ComicKCatalogTest {
         assertEquals(listOf("safe", "suggestive"), query.queryParameterValues("content_rating"))
     }
 
-    @Test fun `latest and popular browse use distinct sorts and only full pages continue`() {
+    @Test fun `latest and default filter search use distinct sorts and only full pages continue`() {
         val calls = mutableListOf<HttpUrl>()
         val source = catalog(request = {
             calls.add(it)

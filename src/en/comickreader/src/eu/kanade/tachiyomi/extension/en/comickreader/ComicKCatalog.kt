@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.comickreader
 
+import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -11,6 +12,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -24,10 +26,16 @@ import kotlin.coroutines.cancellation.CancellationException
 
 private const val SLUG = "comicKSlug"
 private const val MATCH_INFO = "comicKMatchInfo"
+private const val FULL_DETAILS = "comicKFullDetails"
 private const val READER = "comicKComixId"
-private const val PAGE_SIZE = 25
+internal const val PAGE_SIZE = 25
 private val readerId = Regex("[a-z0-9]+")
 private val ratings = listOf("safe", "suggestive", "erotica", "pornographic")
+
+internal fun allowedRatings(maxRating: String) = when (maxRating) {
+    "", "pornographic" -> ratings
+    else -> ratings.take((ratings.indexOf(maxRating) + 1).coerceAtLeast(1))
+}
 
 internal class ComicKCatalog(
     maxRating: String,
@@ -37,13 +45,16 @@ internal class ComicKCatalog(
     private val providers: List<ChapterProvider> = emptyList(),
     private val verifyLatest: suspend (SChapter) -> Boolean = { true },
     private val useComix: Boolean = true,
+    private val requestDetails: suspend (HttpUrl) -> ComicKDetails? = { null },
 ) {
-    private val allowed = when (maxRating) {
-        "", "pornographic" -> ratings
-        else -> ratings.take((ratings.indexOf(maxRating) + 1).coerceAtLeast(1))
-    }
+    private val allowed = allowedRatings(maxRating)
 
-    private suspend fun search(query: String, page: Int = 1, latest: Boolean = false): List<ComicKTitle> {
+    private suspend fun search(
+        query: String,
+        page: Int = 1,
+        latest: Boolean = false,
+        filters: FilterList = FilterList(),
+    ): List<ComicKTitle> {
         val url = "https://api.comick.dev/v1.0/search".toHttpUrl().newBuilder().apply {
             addQueryParameter("media_type", "manga")
             addQueryParameter("limit", PAGE_SIZE.toString())
@@ -54,15 +65,31 @@ internal class ComicKCatalog(
                 addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
             }
             allowed.forEach { addQueryParameter("content_rating", it) }
+            ComicKFilters.apply(this, filters, allowed)
         }.build()
         return request(url)
     }
 
-    suspend fun browse(page: Int, query: String = "", latest: Boolean = false): MangasPage {
-        if (query.isNotEmpty() && page > 1) return MangasPage(emptyList(), false)
-        val rows = search(query, page, latest)
+    suspend fun browse(page: Int, query: String = "", latest: Boolean = false, filters: FilterList = FilterList()): MangasPage {
+        if (page > 50 || (query.isNotEmpty() && page > 1)) return MangasPage(emptyList(), false)
+        val rows = search(query, page, latest, filters)
         val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
-        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && rows.size >= PAGE_SIZE)
+        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && page < 50 && rows.size >= PAGE_SIZE)
+    }
+
+    private suspend fun metadata(manga: SManga): ComicKDetails? {
+        val hid = manga.url.removePrefix("/comic/")
+        val slug = (manga.memo[SLUG] as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) ?: hid
+        val url = "https://api.comick.dev/v1.0/comic".toHttpUrl().newBuilder()
+            .addPathSegment(slug).addPathSegment("").build()
+        val details = try {
+            requestDetails(url)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        return details?.takeIf { it.comic.hid == hid && it.comic.isManga && it.comic.contentRating in allowed }
     }
 
     suspend fun byUrl(url: HttpUrl): SManga? {
@@ -103,9 +130,10 @@ internal class ComicKCatalog(
             runCatching { Json.decodeFromJsonElement<ComicKTitle>(data) }.getOrNull()
                 ?.takeIf { manga.url == "/comic/" + it.hid && it.contentRating in allowed }
         }
+        val metadata = if (fetchDetails) metadata(manga) else null
         val details = if (fetchDetails) {
             try {
-                lookup(manga)
+                metadata?.comic ?: lookup(manga)
             } catch (error: IOException) {
                 // A temporary catalog outage need not block known reader URLs.
                 if (!fetchChapters || cached == null) throw error
@@ -121,7 +149,14 @@ internal class ComicKCatalog(
             existing == null || providers.isNotEmpty() -> lookup(manga)
             else -> null
         }
-        val updated = details?.toManga() ?: manga
+        val updated = details?.toManga(metadata, cached?.externalIds) ?: manga
+        // A failed detail request can still return a valid search row without credits or community tags.
+        if (details != null && metadata == null && manga.memo[FULL_DETAILS] == JsonPrimitive(true)) {
+            updated.genre = manga.genre ?: updated.genre
+            updated.author = manga.author
+            updated.artist = manga.artist
+            updated.memo = JsonObject(updated.memo + (FULL_DETAILS to JsonPrimitive(true)))
+        }
         var id = existing
         val result = if (fetchChapters) {
             if (!useComix && providers.isEmpty()) throw Exception("Enable at least one reading site in ComicK settings.")
@@ -229,6 +264,12 @@ internal class ComicKTitle(
     private val country: String? = null,
     val year: Int? = null,
     private val status: Int? = null,
+    private val genres: List<Int>? = null,
+    private val demographic: Int? = null,
+    @SerialName("violence_rating") val violenceRating: String? = null,
+    @SerialName("md_comic_md_genres") private val genreLinks: List<ComicKGenreLink>? = null,
+    @SerialName("mu_comic_categories") private val categories: List<ComicKCategory>? = null,
+    private val links: JsonObject? = null,
 ) {
     @Serializable
     class Alias(val title: String, val lang: String? = null, @SerialName("is_default") val preferred: Boolean = false)
@@ -237,6 +278,16 @@ internal class ComicKTitle(
     class Cover(val b2key: String? = null)
 
     val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
+
+    // The manga chart omits media_type, country, aliases and external IDs.
+    val isChartTitle get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()
+
+    val trackerIds: Map<String, String?>?
+        get() = externalIds ?: links?.let { source ->
+            trackerKeys.mapNotNull { (short, full) ->
+                (source[short] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { full to it }
+            }.toMap()
+        }
 
     val displayTitle: String
         get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
@@ -257,15 +308,22 @@ internal class ComicKTitle(
             else -> null
         }
 
-    fun toManga() = SManga.create().apply {
+    fun toManga(
+        metadata: ComicKDetails? = null,
+        knownIds: Map<String, String?>? = null,
+        chart: Boolean = false,
+    ) = SManga.create().apply {
         url = "/comic/" + hid
         title = displayTitle
         memo = buildJsonObject {
             put(SLUG, slug)
+            if (metadata != null) put(FULL_DETAILS, true)
+            if (chart || !isManga) return@buildJsonObject
             // Retain only the identity fields for title matching during library updates.
             val info = ComicKTitle(
                 hid, slug, this@ComicKTitle.title, mediaType, contentRating,
-                externalIds = externalIds, titles = titles?.filter { it.lang == "en" || it.lang in originalLanguages },
+                externalIds = knownIds.orEmpty() + trackerIds.orEmpty(),
+                titles = titles?.filter { it.lang == "en" || it.lang in originalLanguages },
                 country = country, year = year,
             )
             put(MATCH_INFO, Json.encodeToJsonElement(info))
@@ -276,11 +334,20 @@ internal class ComicKTitle(
         status = when (this@ComicKTitle.status) {
             1 -> SManga.ONGOING
             2 -> SManga.COMPLETED
-            3 -> SManga.ON_HIATUS
-            4 -> SManga.CANCELLED
+            3 -> SManga.CANCELLED
+            4 -> SManga.ON_HIATUS
             else -> SManga.UNKNOWN
         }
-        genre = format?.replaceFirstChar { it.uppercase() }
+        genre = buildList {
+            format?.let { add(it.replaceFirstChar(Char::uppercase)) }
+            (metadata?.demographic?.takeIf(String::isNotBlank) ?: demographics[demographic])?.let(::add)
+            val named = genreLinks.orEmpty().mapNotNull { it.mangaName() }
+            addAll(named.ifEmpty { ComicKFilters.labels(genres.orEmpty()) })
+            addAll(categories.orEmpty().mapNotNull { it.label() })
+        }.map(String::trim).filter(String::isNotEmpty).distinctBy(String::lowercase)
+            .joinToString(", ").ifEmpty { null }
+        author = metadata?.authorNames
+        artist = metadata?.artistNames
         description = buildString {
             lastChapter?.content?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0 }?.let {
                 append("ComicK lists chapter ").append(it.removeSuffix(".0")).append(". ")
@@ -297,7 +364,7 @@ internal class ComicKTitle(
         for (candidate in candidates) {
             if (!readerId.matches(candidate.hid) || candidate.hasChapters == false) continue
             val shared = candidate.links.orEmpty().mapNotNull { (key, link) ->
-                val external = trackerKeys[key]?.let { externalIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                val external = trackerKeys[key]?.let { trackerIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 val path = link?.toHttpUrlOrNull()?.pathSegments ?: return@mapNotNull null
                 val actual = path.getOrNull(if (key == "mb") 0 else 1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 external == actual
@@ -319,6 +386,7 @@ internal class ComicKTitle(
 
     companion object {
         private val originalLanguages = setOf("ko", "ja", "zh")
+        private val demographics = mapOf(1 to "Shounen", 2 to "Shoujo", 3 to "Seinen", 4 to "Josei")
         private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
         private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
     }

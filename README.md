@@ -4,14 +4,14 @@ This repository offers two independently installable English extensions for Tach
 
 | Extension | Version | What it does | Downloads |
 | --- | --- | --- | --- |
-| **ComicK** | 1.6.3 (106003) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.74/tachiyomi-en.comickreader-v1.6.3.apk) |
+| **ComicK** | 1.6.4 (106004) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.apk) |
 | **Comix** | 1.6.75 (106075) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.apk) |
 
 ## Install in Tachimanga
 
 1. Refresh your extension repository. If you already use this repository, keep the same URL.
-2. For the updated **Latest** tab, update **Comix to 1.6.75** and reopen **Comix → Latest**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
-3. If you use the combined chapter list, install or update **ComicK 1.6.3** from Extensions. ComicK can run by itself.
+2. If you use **Comix**, update it to **1.6.75**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
+3. Install or update **ComicK 1.6.4** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
 4. For multiple translations, open a series and tap **Scanlators** under the chapter count. Include all groups and turn off **Priority** if it hides other versions. Check [Tachimanga's settings](https://tachimanga.app/docs/changelogs.html) for duplicate skipping during reading.
 
 For a new repository, add this URL in your reader.
@@ -20,7 +20,7 @@ For a new repository, add this URL in your reader.
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.74) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
+Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.4) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
 
 ## Library and chapter choices
 
@@ -37,6 +37,14 @@ COMIX can refresh the general and type-specific lists at different times. When y
 Each extension opens at most two COMIX chapter lists at once. The extension starts its timeout when a title starts loading. If that page stalls or misses startup, the extension can retry once on the other COMIX mirror. For an interrupted full list, it checks the latest uploads and total before reusing recent progress. Verification prompts and explicit errors still need attention.
 
 Keep **Faster chapter list fetching** enabled in Comix for routine updates. When your reader retains chapter links but loses the extension’s update information, Comix checks whether the saved uploads and the first page together account for the site’s total. If they don't, it continues through the archive. For a full check of older uploads, turn off this setting. New titles and large libraries can still take time.
+
+## Browsing ComicK
+
+**Popular** uses [ComicK’s seven-day trending chart](https://comick.dev/top/trending?day=7) and keeps its ranking while you scroll. By default it shows safe, non-graphic entries, like the public chart. Turn off **Match ComicK’s public Popular chart** in the extension settings to use your content rating preference. The site and its API can update at different times.
+
+**Filter** runs a catalog search. Leave the search field empty to browse by genre or use a title together with filters. Choose **Most followed** for the all-time list. You can select origin, demographic, status, translation, chapter count, release year, rating and more. Include or exclude genres, themes, formats and content labels separately. For community tags, try **Magic, -Time Travel** to find titles tagged Magic and exclude Time Travel.
+
+**Title details** include creators, genres, themes, format, demographic and community tags when available. If ComicK's details are temporarily unavailable, the extension uses the catalog's basic labels and keeps previously loaded credits and tags when the reader has retained them. Chapter-only refreshes skip the extra metadata request.
 
 ## How ComicK finds chapters
 

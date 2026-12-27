@@ -23,6 +23,7 @@ import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.runWebView
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -93,15 +94,49 @@ abstract class ComicK :
 
     private fun enabled(key: String) = preferences.getBoolean(SITE_PREF + key, true)
 
+    private fun catalogHeaders() = headers.newBuilder()
+        .set("Origin", "https://comick.dev")
+        .set("Referer", "https://comick.dev/")
+        .set("Accept", "application/json")
+        .build()
+
+    private val popular = ComicKPopular(request = { url ->
+        val payload = siteClient.get(url, catalogHeaders()).parseAs<JsonElement>()
+        // The documented ranked array can also be grouped by window in days.
+        val ranked = if (payload is JsonObject) payload["7"] else payload
+        ranked?.parseAs<List<ComicKTitle>>() ?: throw IOException("ComicK did not return its seven-day chart")
+    })
+
+    // The public title document includes the community categories and credits omitted by search.
+    private suspend fun titleMetadata(url: HttpUrl): ComicKDetails? {
+        val payload = runWebView<String?>(timeout = 5.seconds) {
+            blockImages = true
+            val bridge = randomName()
+            jsBridge(bridge) { resolve(it.takeIf(String::isNotBlank)) }
+            onPageFinished { finished ->
+                val current = finished.toHttpUrlOrNull()
+                if (current == null || !current.isHttps || current.host != url.host || current.port != url.port) {
+                    resolve(null)
+                } else {
+                    evaluateJs(
+                        """
+                            (() => {
+                                const raw = (document.querySelector('pre') || document.body)?.textContent?.trim() || '';
+                                window.$bridge.post(raw.startsWith('{') ? raw : '');
+                            })();
+                        """.trimIndent(),
+                    )
+                }
+            }
+            loadUrl(url.toString())
+        }
+        return payload?.parseAs<ComicKDetails>()
+    }
+
     private fun catalog() = ComicKCatalog(
         maxRating = preferences.contentRating(),
         request = { url ->
-            val catalogHeaders = headers.newBuilder()
-                .set("Origin", "https://comick.dev")
-                .set("Referer", "https://comick.dev/")
-                .set("Accept", "application/json")
-                .build()
-            client.get(url, catalogHeaders, cacheControl = CacheControl.FORCE_NETWORK).parseAs<List<ComicKTitle>>()
+            client.get(url, catalogHeaders(), cacheControl = CacheControl.FORCE_NETWORK).parseAs<List<ComicKTitle>>()
         },
         searchReader = { title ->
             val url = baseUrl.toHttpUrl().newBuilder()
@@ -116,6 +151,7 @@ abstract class ComicK :
         providers = readers.filter { enabled(it.key) },
         useComix = enabled("title"),
         verifyLatest = ::hasFirstImage,
+        requestDetails = ::titleMetadata,
     )
 
     private suspend fun hasFirstImage(chapter: SChapter): Boolean {
@@ -243,7 +279,11 @@ abstract class ComicK :
 
     override fun Headers.Builder.configureHeaders() = add("Accept", "*/*")
 
-    override suspend fun getPopularManga(page: Int) = catalog().browse(page)
+    override suspend fun getPopularManga(page: Int) = popular.page(
+        page,
+        preferences.contentRating(),
+        preferences.getBoolean(PREF_PUBLIC_CHART, true),
+    )
 
     override suspend fun getLatestUpdates(page: Int) = catalog().browse(page, latest = true)
 
@@ -252,8 +292,10 @@ abstract class ComicK :
         keyword.toHttpUrlOrNull()?.let { url ->
             if (url.host == "comick.dev") return MangasPage(listOfNotNull(catalog().byUrl(url)), false)
         }
-        return catalog().browse(page, keyword)
+        return catalog().browse(page, keyword, filters = filters)
     }
+
+    override fun getFilterList(data: JsonElement?): FilterList = ComicKFilters.list()
 
     override suspend fun getMangaByUrl(url: HttpUrl) = catalog().byUrl(url)
 
@@ -662,6 +704,13 @@ abstract class ComicK :
         pathSegments[4] == "chapters"
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_PUBLIC_CHART
+            title = "Match ComicK’s public Popular chart"
+            summary = "Show safe, non-graphic titles from the seven-day chart. Turn off to use your content rating setting."
+            setDefaultValue(true)
+        }.let(screen::addPreference)
+
         val sites = listOf("title" to "COMIX") + readers.map { it.key to it.label }
         for ((id, site) in sites) {
             SwitchPreferenceCompat(screen.context).apply {
@@ -692,6 +741,7 @@ abstract class ComicK :
     private fun SharedPreferences.contentRating() = getString(PREF_CONTENT_RATING, DEFAULT_CONTENT_RATING) ?: DEFAULT_CONTENT_RATING
 
     companion object {
+        private const val PREF_PUBLIC_CHART = "comicKPublicChart"
         private const val PREF_CONTENT_RATING = "pref_content_rating"
         private const val PREF_INCREMENTAL = "comick_incremental_releases"
         private const val DEFAULT_CONTENT_RATING = "suggestive"
