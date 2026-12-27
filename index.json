@@ -36,13 +36,13 @@
         "name": "ComicK",
         "packageName": "eu.kanade.tachiyomi.extension.en.comickreader",
         "resources": {
-          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.apk",
+          "apkUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.apk",
           "iconUrl": "https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/icon/comickreader.png",
-          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.jar"
+          "jarUrl": "https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106004",
-        "versionName": "1.6.4",
+        "versionCode": "106005",
+        "versionName": "1.6.5",
         "contentWarning": "CONTENT_WARNING_MIXED",
         "sources": [
           {
