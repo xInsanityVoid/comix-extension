@@ -16,7 +16,7 @@ internal class MangaDex(private val get: suspend (HttpUrl) -> JsonObject) : Chap
 
     override suspend fun chapters(title: ComicKTitle, saved: List<SChapter>): List<SChapter> {
         val savedIds = saved.map { ids(it).first }.toSet()
-        val linked = title.trackerIds?.get(key)?.takeIf(uuid::matches)
+        val linked = title.trackerIds[key]?.takeIf(uuid::matches)
         check(savedIds.size <= 1 && (linked == null || savedIds.isEmpty() || linked in savedIds)) {
             "Saved MangaDex chapters belong to a different series"
         }
@@ -62,7 +62,7 @@ internal class MangaDex(private val get: suspend (HttpUrl) -> JsonObject) : Chap
                 val info = candidate.attributes
                 val shared = trackers.mapNotNull { (remote, local) ->
                     val a = info.links?.get(remote)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-                    val b = title.trackerIds?.get(local)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                    val b = title.trackerIds[local] ?: return@mapNotNull null
                     a == b
                 }
                 if (shared.isNotEmpty()) {

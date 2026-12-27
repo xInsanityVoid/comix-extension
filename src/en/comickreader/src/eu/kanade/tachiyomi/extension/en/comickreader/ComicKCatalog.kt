@@ -28,6 +28,8 @@ private const val SLUG = "comicKSlug"
 private const val MATCH_INFO = "comicKMatchInfo"
 private const val FULL_DETAILS = "comicKFullDetails"
 private const val READER = "comicKComixId"
+private const val NO_RELEASES = "No readable English releases found yet. Refresh later or try Global Search.\n\n"
+private const val PARTIAL_CHECK = "Some reading sites did not respond. Refresh to check for English releases.\n\n"
 internal const val PAGE_SIZE = 25
 private val readerId = Regex("[a-z0-9]+")
 private val ratings = listOf("safe", "suggestive", "erotica", "pornographic")
@@ -54,6 +56,7 @@ internal class ComicKCatalog(
         page: Int = 1,
         latest: Boolean = false,
         filters: FilterList = FilterList(),
+        label: Pair<String, List<String>>? = null,
     ): List<ComicKTitle> {
         val url = "https://api.comick.dev/v1.0/search".toHttpUrl().newBuilder().apply {
             addQueryParameter("media_type", "manga")
@@ -65,16 +68,23 @@ internal class ComicKCatalog(
                 addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
             }
             allowed.forEach { addQueryParameter("content_rating", it) }
-            ComicKFilters.apply(this, filters, allowed)
+            ComicKFilters.apply(this, filters, allowed, label)
         }.build()
         return request(url)
     }
 
     suspend fun browse(page: Int, query: String = "", latest: Boolean = false, filters: FilterList = FilterList()): MangasPage {
-        if (page > 50 || (query.isNotEmpty() && page > 1)) return MangasPage(emptyList(), false)
-        val rows = search(query, page, latest, filters)
+        // Only user searches can be tag selections. Internal title lookups always use q.
+        val label = ComicKFilters.label(query)
+        val keyword = when {
+            label != null -> ""
+            query.startsWith("title:", ignoreCase = true) -> query.substringAfter(':').trim()
+            else -> query
+        }
+        if (page > 50 || (keyword.isNotEmpty() && page > 1)) return MangasPage(emptyList(), false)
+        val rows = search(keyword, page, latest, filters, label)
         val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
-        return MangasPage(titles.map { it.toManga() }, query.isEmpty() && page < 50 && rows.size >= PAGE_SIZE)
+        return MangasPage(titles.map { it.toManga() }, keyword.isEmpty() && page < 50 && rows.size >= PAGE_SIZE)
     }
 
     private suspend fun metadata(manga: SManga): ComicKDetails? {
@@ -107,11 +117,11 @@ internal class ComicKCatalog(
         throw Exception("ComicK could not find this title. Check the content rating setting or refresh the series.")
     }
 
-    private suspend fun match(title: ComicKTitle): String {
-        for (name in title.searchNames.take(2)) {
+    private suspend fun match(title: ComicKTitle): String? {
+        for (name in title.comixQueries) {
             title.match(searchReader(name))?.let { return it }
         }
-        throw Exception("No matching COMIX chapters found for " + title.displayTitle + ". Try Global Search.")
+        return null
     }
 
     suspend fun update(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean): SMangaUpdate {
@@ -130,10 +140,13 @@ internal class ComicKCatalog(
             runCatching { Json.decodeFromJsonElement<ComicKTitle>(data) }.getOrNull()
                 ?.takeIf { manga.url == "/comic/" + it.hid && it.contentRating in allowed }
         }
-        val metadata = if (fetchDetails) metadata(manga) else null
-        val details = if (fetchDetails) {
+        // A reader can retry an older, format-only listing with just the chapter flag.
+        val sparse = fetchChapters && chapters.isEmpty() && manga.memo[FULL_DETAILS] != JsonPrimitive(true) &&
+            (manga.genre.isNullOrBlank() || manga.genre?.lowercase() in setOf("manga", "manhwa", "manhua"))
+        val metadata = if (fetchDetails || sparse) metadata(manga) else null
+        val details = metadata?.comic ?: if (fetchDetails) {
             try {
-                metadata?.comic ?: lookup(manga)
+                lookup(manga)
             } catch (error: IOException) {
                 // A temporary catalog outage need not block known reader URLs.
                 if (!fetchChapters || cached == null) throw error
@@ -143,13 +156,13 @@ internal class ComicKCatalog(
             null
         }
         val entry = when {
-            details != null -> details
+            details != null -> details.matchInfo(cached)
             !fetchChapters -> null
             cached != null -> cached
             existing == null || providers.isNotEmpty() -> lookup(manga)
             else -> null
         }
-        val updated = details?.toManga(metadata, cached?.externalIds) ?: manga
+        val updated = details?.toManga(metadata, entry) ?: manga
         // A failed detail request can still return a valid search row without credits or community tags.
         if (details != null && metadata == null && manga.memo[FULL_DETAILS] == JsonPrimitive(true)) {
             updated.genre = manga.genre ?: updated.genre
@@ -179,10 +192,11 @@ internal class ComicKCatalog(
                 val all = linkedMapOf<String, Result<List<SChapter>>>()
                 if (useComix) {
                     all["title"] = attempt {
-                        val matched = existing ?: withTimeoutOrNull(15_000L) { match(checkNotNull(entry)) }
+                        val matched = existing ?: withTimeoutOrNull(15_000L) { match(checkNotNull(entry)).orEmpty() }
                             ?: throw IOException("Timed out searching COMIX")
+                        if (matched.isEmpty()) return@attempt emptyList()
                         val reader = SManga.create().apply { url = "/" + matched }
-                        readChapters(reader, savedComix).also { id = matched }
+                        readChapters(reader, savedComix).also { if (it.isNotEmpty()) id = matched }
                     }
                 }
                 jobs.forEach { (provider, job) -> all[provider.key] = job.await() }
@@ -209,7 +223,17 @@ internal class ComicKCatalog(
                 if (results.values.all { it.isFailure }) {
                     throw IOException("Could not load chapters from $checked. Check your connection and retry.", failure)
                 }
-                throw IOException("No readable English chapters found on $checked. Try Global Search.", failure)
+                // Tachimanga saves a combined update only after this method returns.
+                // A first lookup with no releases must still deliver the title's tags and credits.
+                val previous = updated.description.orEmpty()
+                val retry = previous.startsWith(NO_RELEASES) || previous.startsWith(PARTIAL_CHECK)
+                if ((details == null && !retry) || chapters.isNotEmpty() || existing != null) {
+                    throw IOException("No readable English chapters found on $checked. Try Global Search.", failure)
+                }
+                val notice = if (failure == null) NO_RELEASES else PARTIAL_CHECK
+                updated.description = notice + previous.removePrefix(NO_RELEASES).removePrefix(PARTIAL_CHECK)
+            } else {
+                updated.description = updated.description?.removePrefix(NO_RELEASES)?.removePrefix(PARTIAL_CHECK)
             }
             results.flatMap { (key, result) ->
                 // Keep saved editions during outages. Filter overlap by stable URL only.
@@ -282,12 +306,12 @@ internal class ComicKTitle(
     // The manga chart omits media_type, country, aliases and external IDs.
     val isChartTitle get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()
 
-    val trackerIds: Map<String, String?>?
-        get() = externalIds ?: links?.let { source ->
+    val trackerIds: Map<String, String?>
+        get() = externalIds.orEmpty().filterValues { !it.isNullOrBlank() } + links?.let { source ->
             trackerKeys.mapNotNull { (short, full) ->
-                (source[short] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { full to it }
+                (source[short] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content?.let { full to it }
             }.toMap()
-        }
+        }.orEmpty()
 
     val displayTitle: String
         get() = titles?.firstOrNull { it.lang == "en" && it.preferred }?.title
@@ -300,6 +324,14 @@ internal class ComicKTitle(
         get() = (listOf(displayTitle, title) + titles.orEmpty().filter { it.lang == "en" }.map { it.title })
             .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }
 
+    val comixQueries: List<String>
+        get() {
+            val english = titles.orEmpty().filter { it.lang == "en" }.map { it.title }
+            val preferred = (listOf(displayTitle) + english)
+                .filter(String::isNotBlank).distinctBy { it.normalizedTitle() }.take(2)
+            return (preferred + title).distinctBy { it.normalizedTitle() }
+        }
+
     val format: String?
         get() = when (country) {
             "kr" -> "manhwa"
@@ -308,9 +340,22 @@ internal class ComicKTitle(
             else -> null
         }
 
+    // Search and the detail document sometimes carry different aliases or tracker links.
+    // Use the same compact identity for the first lookup and subsequent chapter refreshes.
+    fun matchInfo(cached: ComicKTitle? = null): ComicKTitle {
+        val aliases = (titles.orEmpty() + cached?.titles.orEmpty())
+            .filter { it.lang == "en" || it.lang in originalLanguages }
+            .distinctBy { it.lang to it.title }
+        return ComicKTitle(
+            hid, slug, title, mediaType, contentRating,
+            externalIds = cached?.trackerIds.orEmpty() + trackerIds,
+            titles = aliases, country = country ?: cached?.country, year = year ?: cached?.year,
+        )
+    }
+
     fun toManga(
         metadata: ComicKDetails? = null,
-        knownIds: Map<String, String?>? = null,
+        identity: ComicKTitle? = null,
         chart: Boolean = false,
     ) = SManga.create().apply {
         url = "/comic/" + hid
@@ -319,14 +364,7 @@ internal class ComicKTitle(
             put(SLUG, slug)
             if (metadata != null) put(FULL_DETAILS, true)
             if (chart || !isManga) return@buildJsonObject
-            // Retain only the identity fields for title matching during library updates.
-            val info = ComicKTitle(
-                hid, slug, this@ComicKTitle.title, mediaType, contentRating,
-                externalIds = knownIds.orEmpty() + trackerIds.orEmpty(),
-                titles = titles?.filter { it.lang == "en" || it.lang in originalLanguages },
-                country = country, year = year,
-            )
-            put(MATCH_INFO, Json.encodeToJsonElement(info))
+            put(MATCH_INFO, Json.encodeToJsonElement(identity ?: matchInfo()))
         }
         thumbnail_url = covers?.firstOrNull()?.b2key?.takeIf { it.isNotBlank() }?.let {
             "https://meo.comick.pictures".toHttpUrl().newBuilder().addPathSegment(it).build().toString()
@@ -340,7 +378,7 @@ internal class ComicKTitle(
         }
         genre = buildList {
             format?.let { add(it.replaceFirstChar(Char::uppercase)) }
-            (metadata?.demographic?.takeIf(String::isNotBlank) ?: demographics[demographic])?.let(::add)
+            (metadata?.demographic?.takeIf(String::isNotBlank) ?: ComicKFilters.demographics[demographic])?.let(::add)
             val named = genreLinks.orEmpty().mapNotNull { it.mangaName() }
             addAll(named.ifEmpty { ComicKFilters.labels(genres.orEmpty()) })
             addAll(categories.orEmpty().mapNotNull { it.label() })
@@ -361,10 +399,12 @@ internal class ComicKTitle(
         val strong = mutableSetOf<String>()
         val byName = mutableSetOf<String>()
         val names = searchNames.map { it.normalizedTitle() }.filter(String::isNotEmpty).toSet()
+        val originals = originalNames.map { it.normalizedTitle() }.filter(String::isNotEmpty).toSet()
+        val ids = trackerIds
         for (candidate in candidates) {
             if (!readerId.matches(candidate.hid) || candidate.hasChapters == false) continue
             val shared = candidate.links.orEmpty().mapNotNull { (key, link) ->
-                val external = trackerKeys[key]?.let { trackerIds?.get(it) }?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                val external = trackerKeys[key]?.let { ids[it] } ?: return@mapNotNull null
                 val path = link?.toHttpUrlOrNull()?.pathSegments ?: return@mapNotNull null
                 val actual = path.getOrNull(if (key == "mb") 0 else 1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 external == actual
@@ -373,8 +413,16 @@ internal class ComicKTitle(
                 if (shared.all { it }) strong.add(candidate.hid)
                 continue
             }
-            if (year == null || year != candidate.year || format != candidate.type) continue
-            if ((listOf(candidate.title) + candidate.altTitles).any { it.normalizedTitle() in names }) {
+            if (year != null && candidate.year != null && year != candidate.year) continue
+            val aliases = (listOf(candidate.title) + candidate.altTitles).map { it.normalizedTitle() }.toSet()
+            val common = aliases.intersect(names)
+            if (common.isEmpty()) continue
+            // COMIX can omit the year and mislabel the origin of new titles. Require
+            // a second independent name, in the original language if formats disagree.
+            val sameFormat = format != null && format == candidate.type
+            val corroborated = aliases.any { original -> original in originals && common.any { it != original } }
+            val sameYear = year != null && year == candidate.year
+            if (corroborated || (sameFormat && (sameYear || common.size >= 2))) {
                 byName.add(candidate.hid)
             }
         }
@@ -386,7 +434,6 @@ internal class ComicKTitle(
 
     companion object {
         private val originalLanguages = setOf("ko", "ja", "zh")
-        private val demographics = mapOf(1 to "Shounen", 2 to "Shoujo", 3 to "Seinen", 4 to "Josei")
         private val trackerKeys = mapOf("al" to "anilist", "mal" to "myanimelist", "mu" to "mangaupdates", "mb" to "mangabaka")
         private fun String.normalizedTitle() = lowercase().filter(Char::isLetterOrDigit)
     }

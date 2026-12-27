@@ -36,8 +36,25 @@ internal object ComicKFilters {
     )
     private val content = mapOf(251 to "Ecchi", 286 to "Gore", 287 to "Sexual Violence", 270 to "Smut")
     private val names = genres + themes + formats + content
+    val demographics = mapOf(1 to "Shounen", 2 to "Shoujo", 3 to "Seinen", 4 to "Josei")
+    private val origins = mapOf("manga" to listOf("jp"), "manhwa" to listOf("kr"), "manhua" to listOf("cn", "tw"))
 
     fun labels(ids: List<Int>): List<String> = ids.distinct().mapNotNull(names::get)
+
+    fun label(query: String): Pair<String, List<String>>? {
+        if (query.isBlank()) return null
+        origins[query.lowercase()]?.let { return "country" to it }
+        demographics.entries.firstOrNull { it.value.equals(query, true) }?.let {
+            return "demographic" to listOf(it.key.toString())
+        }
+        if (names.values.any { it.equals(query, true) }) return "genres" to listOf(query.slug())
+        if (query.startsWith("tag:", ignoreCase = true)) {
+            val slug = query.substringAfter(':').slug()
+            require(slug.isNotEmpty()) { "Enter a community tag after tag:" }
+            return "tags" to listOf(slug)
+        }
+        return null
+    }
 
     private class Choice(name: String, val key: String, vararg val options: Pair<String, String>) : Filter.Select<String>(name, options.map { it.first }.toTypedArray())
 
@@ -65,10 +82,7 @@ internal object ComicKFilters {
         Options(
             "Demographic",
             "demographic",
-            "Shounen" to "1",
-            "Shoujo" to "2",
-            "Seinen" to "3",
-            "Josei" to "4",
+            *demographics.map { (id, name) -> name to id.toString() }.toTypedArray(),
             "Unspecified" to "5",
         ),
         Choice(
@@ -87,7 +101,7 @@ internal object ComicKFilters {
         Terms("Theme", themes),
         Terms("Format", formats),
         Terms("Content", content),
-        Filter.Header("Separate tags with commas. Use a minus sign to exclude a tag, e.g. magic, -weak-to-strong."),
+        Filter.Header("Use the lists above for genres and themes. Separate community tags with commas, e.g. Magic, -Time Travel."),
         Tags(),
         Filter.Separator(),
         NumberField("Minimum chapters", "minimum"),
@@ -107,9 +121,19 @@ internal object ComicKFilters {
         Choice("Violence", "violence_rating", "Any" to "", "Non-graphic" to "none", "Graphic" to "graphic"),
     )
 
-    fun apply(builder: HttpUrl.Builder, filters: FilterList, allowed: List<String>) {
-        val included = mutableListOf<String>()
-        val excluded = mutableListOf<String>()
+    fun apply(builder: HttpUrl.Builder, filters: FilterList, allowed: List<String>, label: Pair<String, List<String>>? = null) {
+        val included = mutableSetOf<String>()
+        val excluded = mutableSetOf<String>()
+        val wanted = mutableSetOf<String>()
+        val blocked = mutableSetOf<String>()
+        if (label != null) {
+            val (key, values) = label
+            when (key) {
+                "genres" -> included.addAll(values)
+                "tags" -> wanted.addAll(values)
+                else -> values.forEach { builder.addQueryParameter(key, it) }
+            }
+        }
         val numbers = mutableMapOf<String, Int>()
         for (filter in filters) {
             when (filter) {
@@ -117,6 +141,10 @@ internal object ComicKFilters {
                 is Options -> {
                     val values = filter.state.filter { it.state }.flatMap { it.value.split(',') }
                     if (values.isEmpty()) continue
+                    if (filter.key == label?.first) {
+                        require(values.any { it in label.second }) { "The selected filter conflicts with the searched label." }
+                        continue
+                    }
                     if (filter.key == "content_rating") {
                         val permitted = values.filter { it in allowed }
                         require(permitted.isNotEmpty()) { "The selected ratings are disabled in ComicK settings." }
@@ -135,14 +163,8 @@ internal object ComicKFilters {
                 is Tags -> {
                     val tags = filter.state.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                     val (negative, positive) = tags.partition { it.startsWith('-') }
-                    val wanted = positive.map { it.slug() }.distinct()
-                    val blocked = negative.map { it.drop(1).slug() }.distinct()
-                    require(wanted.none(String::isEmpty) && blocked.none { it.isEmpty() || it in wanted }) {
-                        "Enter a tag name and avoid including and excluding the same tag."
-                    }
-                    require(wanted.size <= 10 && blocked.size <= 30) { "ComicK allows up to 10 included and 30 excluded tags." }
-                    wanted.forEach { builder.addQueryParameter("tags", it) }
-                    blocked.forEach { builder.addQueryParameter("excluded-tags", it) }
+                    positive.mapTo(wanted) { it.slug() }
+                    negative.mapTo(blocked) { it.drop(1).slug() }
                 }
                 is Completed -> if (filter.state) builder.addQueryParameter("completed", "true")
                 is UnknownCount -> if (filter.state) builder.addQueryParameter("showall", "true")
@@ -173,6 +195,13 @@ internal object ComicKFilters {
             "The start year cannot exceed the end year."
         }
         numbers.forEach { (key, value) -> builder.addQueryParameter(key, value.toString()) }
+        require(wanted.none(String::isEmpty) && blocked.none { it.isEmpty() || it in wanted }) {
+            "Enter a tag name and avoid including and excluding the same tag."
+        }
+        require(wanted.size <= 10 && blocked.size <= 30) { "ComicK allows up to 10 included and 30 excluded tags." }
+        wanted.forEach { builder.addQueryParameter("tags", it) }
+        blocked.forEach { builder.addQueryParameter("excluded-tags", it) }
+        require(included.none { it in excluded }) { "A genre cannot be included and excluded at the same time." }
         require(included.size <= 10 && excluded.size <= 40) { "ComicK allows up to 10 included and 40 excluded genre selections." }
         included.forEach { builder.addQueryParameter("genres", it) }
         excluded.forEach { builder.addQueryParameter("excludes", it) }

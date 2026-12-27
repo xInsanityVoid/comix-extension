@@ -4,14 +4,14 @@ This repository offers two independently installable English extensions for Tach
 
 | Extension | Version | What it does | Downloads |
 | --- | --- | --- | --- |
-| **ComicK** | 1.6.4 (106004) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.4/tachiyomi-en.comickreader-v1.6.4.apk) |
+| **ComicK** | 1.6.5 (106005) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.apk) |
 | **Comix** | 1.6.75 (106075) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.apk) |
 
 ## Install in Tachimanga
 
 1. Refresh your extension repository. If you already use this repository, keep the same URL.
 2. If you use **Comix**, update it to **1.6.75**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
-3. Install or update **ComicK 1.6.4** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
+3. Install or update **ComicK 1.6.5** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
 4. For multiple translations, open a series and tap **Scanlators** under the chapter count. Include all groups and turn off **Priority** if it hides other versions. Check [Tachimanga's settings](https://tachimanga.app/docs/changelogs.html) for duplicate skipping during reading.
 
 For a new repository, add this URL in your reader.
@@ -20,7 +20,7 @@ For a new repository, add this URL in your reader.
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.4) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
+Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.5) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
 
 ## Library and chapter choices
 
@@ -44,7 +44,11 @@ Keep **Faster chapter list fetching** enabled in Comix for routine updates. When
 
 **Filter** runs a catalog search. Leave the search field empty to browse by genre or use a title together with filters. Choose **Most followed** for the all-time list. You can select origin, demographic, status, translation, chapter count, release year, rating and more. Include or exclude genres, themes, formats and content labels separately. For community tags, try **Magic, -Time Travel** to find titles tagged Magic and exclude Time Travel.
 
-**Title details** include creators, genres, themes, format, demographic and community tags when available. If ComicK's details are temporarily unavailable, the extension uses the catalog's basic labels and keeps previously loaded credits and tags when the reader has retained them. Chapter-only refreshes skip the extra metadata request.
+**Title tags** appear below the description. For example, [Second Life](https://comick.dev/comic/idome-no-jinsei-musume-no-tame-ni-jukurendo-o-kiwamete-saikyou-ni-naru) has **Manga**, **Seinen**, **Action**, **Fantasy** and **Reincarnation**. Search for one of these labels in ComicK to browse matching series. The extension recognizes exact format, origin, demographic, genre, content and theme names. Use `title:Reincarnation` to search for those words in titles or `tag:Male Protagonist` for a community tag.
+
+To combine the labels from Second Life, open **Filter**, select **Manga (Japan)** under **Origin**, **Seinen** under **Demographic**, **Action** and **Fantasy** under **Genre**, and **Reincarnation** under **Theme**. Use the **Tags** field for community tags.
+
+The extension can save creators and tags even if a first lookup finds no readable release. Chapter-only checks skip the extra details request for existing chapters. An older entry with only the format label and no chapters can fetch details on its next retry.
 
 ## How ComicK finds chapters
 
@@ -60,6 +64,8 @@ Keep **Faster chapter list fetching** enabled in Comix for routine updates. When
 | WEBTOON | Free English episodes of matching Originals |
 
 Open **ComicK → Settings** and use the **Include** switches to choose reading sites. All six are enabled by default. To use the other five without COMIX, turn off **Include COMIX**. Refresh the series to apply the selection. Other Tachimanga extensions do not need to be installed. To search a site outside this list, use the app’s **Global Search** button.
+
+For newly listed titles, COMIX sometimes has no release year or lists a different origin. ComicK checks shared tracker IDs first. Without a shared ID, a match across different formats requires two distinct names, including an original-language title. Ambiguous candidates and conflicting years without a shared ID are skipped.
 
 The chapter name identifies its site. A label like **Chapter 77 · ManhwaFreak · MangaDex** tells you both the credited group and the reading site. Choosing that row opens that site's pages. Multiple sites may host the same translation. The extension keeps separate links so you can try another version when a site is unavailable. Release and episode numbering can differ between sites.
 
