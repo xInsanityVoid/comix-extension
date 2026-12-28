@@ -4,14 +4,14 @@ This repository offers two independently installable English extensions for Tach
 
 | Extension | Version | What it does | Downloads |
 | --- | --- | --- | --- |
-| **ComicK** | 1.6.6 (106006) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.6/tachiyomi-en.comickreader-v1.6.6.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.6/tachiyomi-en.comickreader-v1.6.6.apk) |
+| **ComicK** | 1.6.7 (106007) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.7/tachiyomi-en.comickreader-v1.6.7.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.7/tachiyomi-en.comickreader-v1.6.7.apk) |
 | **Comix** | 1.6.75 (106075) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.apk) |
 
 ## Install in Tachimanga
 
 1. Refresh your extension repository. If you already use this repository, keep the same URL.
 2. If you use **Comix**, update it to **1.6.75**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
-3. Install or update **ComicK 1.6.6** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
+3. Install or update **ComicK 1.6.7** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
 4. For multiple translations, open a series and tap **Scanlators** under the chapter count. Include all groups and turn off **Priority** if it hides other versions. Check [Tachimanga's settings](https://tachimanga.app/docs/changelogs.html) for duplicate skipping during reading.
 
 For a new repository, add this URL in your reader.
@@ -20,7 +20,7 @@ For a new repository, add this URL in your reader.
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.6) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
+Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.7) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
 
 ## Library and chapter choices
 
@@ -40,9 +40,17 @@ Keep **Faster chapter list fetching** enabled in Comix for routine updates. When
 
 ## Browsing ComicK
 
-**Latest** follows the [Updates section on ComicK](https://comick.dev/manga#view=%22new%22). It defaults to **New** so a fresh upload of an older chapter also appears. Choose **ComicK → Settings → Latest order → Hot** for the website’s default ranking. Latest follows your content rating setting. Turn on **English updates only** to hide updates in other languages. The reading sites still return English chapters.
+**Latest** defaults to **New chapters (English)**. ComicK records both the time an upload was added and a separate time when a series advanced. The extension checks the English updates for that second timestamp. This filters out batches of old chapters, replacement scans and new translations of an existing chapter. It keeps decimal releases and updates grouped across multiple chapters. Each series appears once per scroll.
 
-ComicK groups chapter uploads by series, so the number of covers per page varies. Each series appears once in the order it first appears in the feed. Refreshing the first page starts a new list. The site can cache results for up to five minutes. To use the previous catalog ordering, open **Filter → Sort by → Latest chapter**.
+For example, ComicK listed an upload of chapter 44 of [Drug-Eating Genius Mage](https://comick.dev/comic/01-medicine-genius-wizard) long after the series reached 48. Another edition of 48 also appeared. Neither advanced the story, so neither should move it to the top of Latest.
+
+Choose **ComicK → Settings → Latest order** to switch views.
+
+- **New chapters (English)** shows advances reported by ComicK. First-page refreshes check again. ComicK groups uploads and caches results, so a release can take time to appear. Reading sites may carry different editions and dates.
+- **All uploads (New)** follows [ComicK’s New feed](https://comick.dev/manga#view=%22new%22), including new versions of old chapters.
+- **Hot** follows ComicK’s activity ranking. The **English updates only** setting applies to Hot and All uploads. All three views honor your content rating.
+
+For the catalog’s series-level sort, use **Filter → Sort by → Latest chapter**.
 
 ComicK uses `https://comick.dev` as its source address. The **Preferred COMIX mirror** setting only affects the COMIX reading site and has no effect on the catalog.
 

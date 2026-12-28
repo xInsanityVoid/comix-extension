@@ -301,6 +301,7 @@ internal class ComicKTitle(
     class Cover(val b2key: String? = null)
 
     val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
+    val latestNumber get() = lastChapter?.content?.toDoubleOrNull()
 
     // The manga chart and update feed omit media_type and some reader matching fields.
     val isMangaSummary get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()

@@ -87,8 +87,8 @@ suspend fun main(args: Array<String>) {
                 val data = directory.resolve("latest-$batch.json").readText()
                 json.decodeFromString<List<ComicKUpdate>>(data)
             }
-            val a = updates.page(1, "suggestive", "new", false)
-            val b = updates.page(2, "suggestive", "new", false)
+            val a = updates.page(1, "suggestive", "uploads", false)
+            val b = updates.page(2, "suggestive", "uploads", false)
             check(a.mangas.isNotEmpty() && b.mangas.isNotEmpty())
             val combined = a.mangas + b.mangas
             check(combined.distinctBy { it.url }.size == combined.size)

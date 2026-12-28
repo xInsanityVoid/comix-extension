@@ -452,7 +452,7 @@ index 00000000..f5252c3b
 +})();
 diff --git a/src/en/comickreader/build.gradle.kts b/src/en/comickreader/build.gradle.kts
 new file mode 100644
-index 00000000..a7e246df
+index 00000000..df53ecd6
 --- /dev/null
 +++ b/src/en/comickreader/build.gradle.kts
 @@ -0,0 +1,23 @@
@@ -464,7 +464,7 @@ index 00000000..a7e246df
 +
 +keiyoushi {
 +    name = "ComicK"
-+    versionCode = 6
++    versionCode = 7
 +    contentWarning = ContentWarning.MIXED
 +    libVersion = "1.6"
 +
@@ -1130,7 +1130,7 @@ index 00000000..c05987dd
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
 new file mode 100644
-index 00000000..10bd5d61
+index 00000000..5841e881
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicK.kt
 @@ -0,0 +1,820 @@
@@ -1865,15 +1865,15 @@ index 00000000..10bd5d61
 +            key = PREF_LATEST_ORDER
 +            title = "Latest order"
 +            summary = "ComicK Updates · %s"
-+            entries = arrayOf("New", "Hot")
-+            entryValues = arrayOf("new", "hot")
++            entries = arrayOf("New chapters (English)", "All uploads (New)", "Hot")
++            entryValues = arrayOf("new", "uploads", "hot")
 +            setDefaultValue("new")
 +        }.let(screen::addPreference)
 +
 +        SwitchPreferenceCompat(screen.context).apply {
 +            key = PREF_ENGLISH_UPDATES
 +            title = "English updates only"
-+            summary = "Limit Latest to English uploads. When off, show all languages like ComicK’s public feed. Reading sites still return English chapters."
++            summary = "Limit All uploads and Hot to English. New chapters always checks English releases."
 +            setDefaultValue(false)
 +        }.let(screen::addPreference)
 +
@@ -1956,10 +1956,10 @@ index 00000000..10bd5d61
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
 new file mode 100644
-index 00000000..0bf80cd5
+index 00000000..5c5c83d0
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKCatalog.kt
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,440 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import eu.kanade.tachiyomi.source.model.FilterList
@@ -2263,6 +2263,7 @@ index 00000000..0bf80cd5
 +    class Cover(val b2key: String? = null)
 +
 +    val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
++    val latestNumber get() = lastChapter?.content?.toDoubleOrNull()
 +
 +    // The manga chart and update feed omit media_type and some reader matching fields.
 +    val isMangaSummary get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()
@@ -2670,10 +2671,10 @@ index 00000000..aaee1224
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKLatest.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKLatest.kt
 new file mode 100644
-index 00000000..2c456a81
+index 00000000..078e2d0a
 --- /dev/null
 +++ b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKLatest.kt
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,114 @@
 +package eu.kanade.tachiyomi.extension.en.comickreader
 +
 +import eu.kanade.tachiyomi.source.model.MangasPage
@@ -2682,15 +2683,31 @@ index 00000000..2c456a81
 +import kotlinx.coroutines.withTimeoutOrNull
 +import kotlinx.serialization.SerialName
 +import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonPrimitive
 +import okhttp3.HttpUrl
 +import okhttp3.HttpUrl.Companion.toHttpUrl
 +import java.io.IOException
++import kotlin.coroutines.cancellation.CancellationException
 +
 +@Serializable
 +internal class ComicKUpdate(
 +    @SerialName("md_comics") val comic: ComicKTitle? = null,
 +    val lang: String? = null,
-+)
++    @SerialName("last_at") private val lastAt: String? = null,
++    @SerialName("created_at") private val createdAt: String? = null,
++    private val chap: JsonPrimitive? = null,
++    private val count: Int? = null,
++) {
++    // Reuploads have a creation time but no last_at, even for another version of
++    // the highest chapter. A grouped release may display a lower number than its last chapter.
++    val advancesSeries: Boolean
++        get() {
++            if (lastAt.isNullOrBlank() || lastAt != createdAt) return false
++            val number = chap?.content?.toDoubleOrNull()
++            val highest = comic?.latestNumber
++            return (count ?: 1) > 1 || number == null || highest == null || number >= highest
++        }
++}
 +
 +internal class ComicKLatest(private val request: suspend (HttpUrl) -> List<ComicKUpdate>) {
 +    private val lock = Mutex()
@@ -2703,42 +2720,62 @@ index 00000000..2c456a81
 +    suspend fun page(page: Int, maxRating: String, order: String, englishOnly: Boolean): MangasPage = lock.withLock {
 +        if (page !in 1..MAX_BATCH) return@withLock MangasPage(emptyList(), false)
 +        val allowed = allowedRatings(maxRating)
++        val advancesOnly = order != "uploads" && order != "hot"
++        val requireEnglish = advancesOnly || englishOnly
 +        val address = "https://api.comick.dev/chapter/".toHttpUrl().newBuilder().apply {
 +            addQueryParameter("media_type", "manga")
 +            allowed.forEach { addQueryParameter("content_rating", it) }
 +            addQueryParameter("order", if (order == "hot") "hot" else "new")
-+            if (englishOnly) addQueryParameter("lang", "en")
++            if (requireEnglish) addQueryParameter("lang", "en")
++            // Request ComicK's larger batch because most uploads may be older chapters.
++            if (advancesOnly) addQueryParameter("device-memory", "8")
 +        }.build()
 +
 +        // Always refresh page one. Only share the scroll position within the same feed.
 +        if (page > 1 && feed == address && page == lastPage) return@withLock lastResult
 +        val continuing = page > 1 && feed == address && page == lastPage + 1
 +        if (continuing && !lastResult.hasNextPage) return@withLock MangasPage(emptyList(), false)
-+        var batch = if (continuing) lastBatch + 1 else page
-+        val titles = withTimeoutOrNull(15_000L) {
-+            while (batch <= MAX_BATCH) {
-+                val rows = request(address.newBuilder().addQueryParameter("page", batch.toString()).build())
-+                if (rows.isEmpty()) break
++        var batch = if (continuing) lastBatch else page - 1
++        val titles = linkedMapOf<String, ComicKTitle>()
++        val start = batch
++        var exhausted = false
++        val completed = withTimeoutOrNull(15_000L) {
++            while (batch < MAX_BATCH) {
++                val url = address.newBuilder().addQueryParameter("page", (batch + 1).toString()).build()
++                val rows = try {
++                    request(url)
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (error: Exception) {
++                    // A later batch is optional. Leave it for the next scroll if it fails.
++                    if (titles.isEmpty()) throw error
++                    break
++                }
++                if (rows.isEmpty()) {
++                    exhausted = true
++                    break
++                }
 +                if (rows.none { it.comic != null }) throw IOException("ComicK returned updates without series information.")
++                batch++
 +                // ComicK groups uploads by series. A batch can contain just one title, and a
 +                // large upload can spill onto the next batch. Keep the first occurrence in site order.
-+                val fresh = rows.asSequence()
-+                    .filter { !englishOnly || it.lang == "en" }
++                rows.asSequence()
++                    .filter { !requireEnglish || it.lang == "en" }
++                    .filter { !advancesOnly || it.advancesSeries }
 +                    .mapNotNull { it.comic }
 +                    .filter { it.isMangaSummary && it.contentRating in allowed }
-+                    .distinctBy { it.hid }
 +                    .filter { !continuing || it.hid !in seen }
-+                    .toList()
-+                if (fresh.isNotEmpty()) return@withTimeoutOrNull fresh
-+                batch++
++                    .forEach { titles.putIfAbsent(it.hid, it) }
++                // Fill a short first screen without fetching a history for every title.
++                if (titles.isNotEmpty() && (!advancesOnly || titles.size >= MIN_TITLES || batch - start >= PREFETCH_LIMIT)) break
 +            }
-+            emptyList()
-+        } ?: throw IOException("Timed out loading ComicK updates. Please refresh.")
++        }
++        if (completed == null && titles.isEmpty()) throw IOException("Timed out loading ComicK updates. Please refresh.")
 +
 +        // Commit only after a successful request so a failed page can be retried.
-+        val result = MangasPage(titles.map { it.toManga(summary = true) }, titles.isNotEmpty() && batch < MAX_BATCH)
++        val result = MangasPage(titles.values.map { it.toManga(summary = true) }, !exhausted && batch < MAX_BATCH)
 +        if (!continuing) seen.clear()
-+        titles.mapTo(seen) { it.hid }
++        seen.addAll(titles.keys)
 +        feed = address
 +        lastPage = page
 +        lastBatch = batch
@@ -2748,6 +2785,8 @@ index 00000000..2c456a81
 +
 +    private companion object {
 +        const val MAX_BATCH = 100
++        const val MIN_TITLES = 12
++        const val PREFETCH_LIMIT = 3
 +    }
 +}
 diff --git a/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKPopular.kt b/src/en/comickreader/src/eu/kanade/tachiyomi/extension/en/comickreader/ComicKPopular.kt

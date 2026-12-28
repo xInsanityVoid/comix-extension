@@ -729,15 +729,15 @@ abstract class ComicK :
             key = PREF_LATEST_ORDER
             title = "Latest order"
             summary = "ComicK Updates · %s"
-            entries = arrayOf("New", "Hot")
-            entryValues = arrayOf("new", "hot")
+            entries = arrayOf("New chapters (English)", "All uploads (New)", "Hot")
+            entryValues = arrayOf("new", "uploads", "hot")
             setDefaultValue("new")
         }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_ENGLISH_UPDATES
             title = "English updates only"
-            summary = "Limit Latest to English uploads. When off, show all languages like ComicK’s public feed. Reading sites still return English chapters."
+            summary = "Limit All uploads and Hot to English. New chapters always checks English releases."
             setDefaultValue(false)
         }.let(screen::addPreference)
 
