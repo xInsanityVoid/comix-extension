@@ -76,12 +76,23 @@ suspend fun main(args: Array<String>) {
         }
     })
     try {
-        for (latest in listOf(false, true)) {
-            val first = catalog.browse(1, latest = latest)
-            val second = catalog.browse(2, latest = latest)
-            check(first.hasNextPage && second.mangas.isNotEmpty())
-            check(first.mangas.map { it.url } != second.mangas.map { it.url })
-            println("latest=$latest first=${first.mangas.size} second=${second.mangas.size}")
+        val first = catalog.browse(1)
+        val second = catalog.browse(2)
+        check(first.hasNextPage && second.mangas.isNotEmpty())
+        check(first.mangas.map { it.url } != second.mangas.map { it.url })
+        println("Catalog first=${first.mangas.size} second=${second.mangas.size}")
+        if (directory != null && directory.resolve("latest-1.json").isFile) {
+            val updates = ComicKLatest { url ->
+                val batch = url.queryParameter("page")
+                val data = directory.resolve("latest-$batch.json").readText()
+                json.decodeFromString<List<ComicKUpdate>>(data)
+            }
+            val a = updates.page(1, "suggestive", "new", false)
+            val b = updates.page(2, "suggestive", "new", false)
+            check(a.mangas.isNotEmpty() && b.mangas.isNotEmpty())
+            val combined = a.mangas + b.mangas
+            check(combined.distinctBy { it.url }.size == combined.size)
+            println("Latest first=${a.mangas.size} second=${b.mangas.size}")
         }
         val cases = json.parseToJsonElement(checkNotNull(object {}.javaClass.getResource("/comick-matches.json")).readText()).jsonArray
         for (case in cases) {

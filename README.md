@@ -4,14 +4,14 @@ This repository offers two independently installable English extensions for Tach
 
 | Extension | Version | What it does | Downloads |
 | --- | --- | --- | --- |
-| **ComicK** | 1.6.5 (106005) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.5/tachiyomi-en.comickreader-v1.6.5.apk) |
+| **ComicK** | 1.6.6 (106006) | Browse ComicK and choose English releases from six sites | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.6/tachiyomi-en.comickreader-v1.6.6.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/comick-v1.6.6/tachiyomi-en.comickreader-v1.6.6.apk) |
 | **Comix** | 1.6.75 (106075) | Browse COMIX directly with its original filters and preferences | [JAR](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.jar) · [APK](https://github.com/xInsanityVoid/comix-extension/releases/download/v1.6.75/tachiyomi-en.comix-v1.6.75.apk) |
 
 ## Install in Tachimanga
 
 1. Refresh your extension repository. If you already use this repository, keep the same URL.
 2. If you use **Comix**, update it to **1.6.75**. If you still use Comix 1.6.72, update it before installing the separate ComicK extension.
-3. Install or update **ComicK 1.6.5** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
+3. Install or update **ComicK 1.6.6** from Extensions. It can run by itself. Refresh an existing series to update its details and tags.
 4. For multiple translations, open a series and tap **Scanlators** under the chapter count. Include all groups and turn off **Priority** if it hides other versions. Check [Tachimanga's settings](https://tachimanga.app/docs/changelogs.html) for duplicate skipping during reading.
 
 For a new repository, add this URL in your reader.
@@ -20,7 +20,7 @@ For a new repository, add this URL in your reader.
 https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/index.pb
 ```
 
-Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.5) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
+Both extensions use API 1.6 and the same signing key as earlier independent builds. [Comix release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/v1.6.75) · [ComicK release and checksums](https://github.com/xInsanityVoid/comix-extension/releases/tag/comick-v1.6.6) · [Repository descriptor](https://raw.githubusercontent.com/xInsanityVoid/comix-extension/repo/repo.json)
 
 ## Library and chapter choices
 
@@ -39,6 +39,12 @@ Each extension opens at most two COMIX chapter lists at once. The extension star
 Keep **Faster chapter list fetching** enabled in Comix for routine updates. When your reader retains chapter links but loses the extension’s update information, Comix checks whether the saved uploads and the first page together account for the site’s total. If they don't, it continues through the archive. For a full check of older uploads, turn off this setting. New titles and large libraries can still take time.
 
 ## Browsing ComicK
+
+**Latest** follows the [Updates section on ComicK](https://comick.dev/manga#view=%22new%22). It defaults to **New** so a fresh upload of an older chapter also appears. Choose **ComicK → Settings → Latest order → Hot** for the website’s default ranking. Latest follows your content rating setting. Turn on **English updates only** to hide updates in other languages. The reading sites still return English chapters.
+
+ComicK groups chapter uploads by series, so the number of covers per page varies. Each series appears once in the order it first appears in the feed. Refreshing the first page starts a new list. The site can cache results for up to five minutes. To use the previous catalog ordering, open **Filter → Sort by → Latest chapter**.
+
+ComicK uses `https://comick.dev` as its source address. The **Preferred COMIX mirror** setting only affects the COMIX reading site and has no effect on the catalog.
 
 **Popular** uses [ComicK’s seven-day trending chart](https://comick.dev/top/trending?day=7) and keeps its ranking while you scroll. By default it shows safe, non-graphic entries, like the public chart. Turn off **Match ComicK’s public Popular chart** in the extension settings to use your content rating preference. The site and its API can update at different times.
 
@@ -86,7 +92,7 @@ node --experimental-vm-modules --test tests/*.test.cjs
 /path/to/upstream/gradlew -p tests/memo test
 ```
 
-The Kotlin tests compile production code with host model stubs. For the optional live reader test, supply a directory of paired catalog and COMIX search captures to probeComicK with -PreaderCaptures=/path/to/captures. Set COMICK_SKIP_COMIX=1 to test the other five providers independently. Optional tasks include `probeComicK` for live catalog pagination and covers, `probeImages` with `-PpagesFile=/path/to/chapter-payload.json` for image fallback, and `probeCovers` with `-PcoversFile=/path/to/browse.json` for representative covers.
+The Kotlin tests compile production code with host model stubs. For the optional live reader test, supply a directory of paired catalog and COMIX search captures to probeComicK with -PreaderCaptures=/path/to/captures. For an optional Latest replay, include the first two public ComicK update responses as `latest-1.json` and `latest-2.json`. Set COMICK_SKIP_COMIX=1 to test the other five providers independently. Optional tasks include `probeComicK` for live catalog pagination and covers, `probeImages` with `-PpagesFile=/path/to/chapter-payload.json` for image fallback, and `probeCovers` with `-PcoversFile=/path/to/browse.json` for representative covers.
 
 The signing certificate has SHA-256 fingerprint `f3d9ad42724b8269e1f0b78339fafa150da8c436b811e17225ad9759260b7264`. Independently signed rebuilds have a different fingerprint.
 

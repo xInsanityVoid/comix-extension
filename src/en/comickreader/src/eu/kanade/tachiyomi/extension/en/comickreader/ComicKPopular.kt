@@ -38,11 +38,11 @@ internal class ComicKPopular(
             snapshot
         }
         val titles = chart.filter {
-            it.isChartTitle && it.contentRating in allowed &&
+            it.isMangaSummary && it.contentRating in allowed &&
                 (!publicChart || (it.contentRating == "safe" && it.violenceRating == "none"))
         }.distinctBy { it.hid }
         val start = (page - 1) * PAGE_SIZE
-        val rows = titles.drop(start).take(PAGE_SIZE).map { it.toManga(chart = true) }
+        val rows = titles.drop(start).take(PAGE_SIZE).map { it.toManga(summary = true) }
         return MangasPage(rows, start + rows.size < titles.size)
     }
 }

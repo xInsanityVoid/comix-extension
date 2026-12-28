@@ -54,7 +54,6 @@ internal class ComicKCatalog(
     private suspend fun search(
         query: String,
         page: Int = 1,
-        latest: Boolean = false,
         filters: FilterList = FilterList(),
         label: Pair<String, List<String>>? = null,
     ): List<ComicKTitle> {
@@ -65,7 +64,7 @@ internal class ComicKCatalog(
             if (query.isNotEmpty()) {
                 addQueryParameter("q", query)
             } else {
-                addQueryParameter("sort", if (latest) "uploaded" else "user_follow_count")
+                addQueryParameter("sort", "user_follow_count")
             }
             allowed.forEach { addQueryParameter("content_rating", it) }
             ComicKFilters.apply(this, filters, allowed, label)
@@ -73,7 +72,7 @@ internal class ComicKCatalog(
         return request(url)
     }
 
-    suspend fun browse(page: Int, query: String = "", latest: Boolean = false, filters: FilterList = FilterList()): MangasPage {
+    suspend fun browse(page: Int, query: String = "", filters: FilterList = FilterList()): MangasPage {
         // Only user searches can be tag selections. Internal title lookups always use q.
         val label = ComicKFilters.label(query)
         val keyword = when {
@@ -82,7 +81,7 @@ internal class ComicKCatalog(
             else -> query
         }
         if (page > 50 || (keyword.isNotEmpty() && page > 1)) return MangasPage(emptyList(), false)
-        val rows = search(keyword, page, latest, filters, label)
+        val rows = search(keyword, page, filters, label)
         val titles = rows.filter { it.isManga && it.contentRating in allowed }.distinctBy { it.hid }
         return MangasPage(titles.map { it.toManga() }, keyword.isEmpty() && page < 50 && rows.size >= PAGE_SIZE)
     }
@@ -303,8 +302,8 @@ internal class ComicKTitle(
 
     val isManga get() = mediaType == "manga" && hid.isNotBlank() && title.isNotBlank()
 
-    // The manga chart omits media_type, country, aliases and external IDs.
-    val isChartTitle get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()
+    // The manga chart and update feed omit media_type and some reader matching fields.
+    val isMangaSummary get() = (mediaType == null || mediaType == "manga") && hid.isNotBlank() && slug.isNotBlank() && title.isNotBlank()
 
     val trackerIds: Map<String, String?>
         get() = externalIds.orEmpty().filterValues { !it.isNullOrBlank() } + links?.let { source ->
@@ -356,14 +355,14 @@ internal class ComicKTitle(
     fun toManga(
         metadata: ComicKDetails? = null,
         identity: ComicKTitle? = null,
-        chart: Boolean = false,
+        summary: Boolean = false,
     ) = SManga.create().apply {
         url = "/comic/" + hid
         title = displayTitle
         memo = buildJsonObject {
             put(SLUG, slug)
             if (metadata != null) put(FULL_DETAILS, true)
-            if (chart || !isManga) return@buildJsonObject
+            if (summary || !isManga) return@buildJsonObject
             put(MATCH_INFO, Json.encodeToJsonElement(identity ?: matchInfo()))
         }
         thumbnail_url = covers?.firstOrNull()?.b2key?.takeIf { it.isNotBlank() }?.let {

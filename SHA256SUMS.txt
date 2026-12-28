@@ -1,2 +1,2 @@
-0ce816e119a6b72bc3888c8fd0eec81618616a21faf211052b7e915c446f3081  tachiyomi-en.comickreader-v1.6.5.apk
-3b7838e77263a240fd8c0ab128e9548d04d6aaab4b0412da1613e1b1f17dce1a  tachiyomi-en.comickreader-v1.6.5.jar
+db23d2a3514fa797e81a4aa53e3508867dc3ead58d640bdd2a2cf27715020edc  tachiyomi-en.comickreader-v1.6.6.apk
+94e28159dc030d8f88a90b4cbe38de2a31819c8c96a559083f9de123e66091c7  tachiyomi-en.comickreader-v1.6.6.jar

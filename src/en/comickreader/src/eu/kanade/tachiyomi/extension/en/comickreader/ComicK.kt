@@ -18,6 +18,7 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.MirrorPreferences
 import keiyoushi.utils.NativeWebViewApi
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
@@ -56,6 +57,17 @@ abstract class ComicK :
     ConfigurableSource {
 
     private val preferences: SharedPreferences by getPreferencesLazy()
+
+    // COMIX is a reading provider. Reuse the old mirror key and index order
+    // without changing ComicK's public catalog URL when users switch providers.
+    private val comixMirrors by lazy {
+        MirrorPreferences(
+            preferences = preferences,
+            mirrors = COMIX_ORIGINS.map { "" to it }.toTypedArray(),
+            title = "Preferred COMIX mirror",
+        )
+    }
+    private val comixUrl get() = comixMirrors.baseUrl
 
     private val siteClient by lazy {
         client.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
@@ -107,30 +119,37 @@ abstract class ComicK :
         ranked?.parseAs<List<ComicKTitle>>() ?: throw IOException("ComicK did not return its seven-day chart")
     })
 
-    // The public title document includes the community categories and credits omitted by search.
-    private suspend fun titleMetadata(url: HttpUrl): ComicKDetails? {
-        val payload = runWebView<String?>(timeout = 5.seconds) {
-            blockImages = true
-            val bridge = randomName()
-            jsBridge(bridge) { resolve(it.takeIf(String::isNotBlank)) }
-            onPageFinished { finished ->
-                val current = finished.toHttpUrlOrNull()
-                if (current == null || !current.isHttps || current.host != url.host || current.port != url.port) {
-                    resolve(null)
-                } else {
-                    evaluateJs(
-                        """
+    private val latest = ComicKLatest { url ->
+        val payload = catalogDocument(url, 10.seconds)?.takeIf { it.startsWith('[') }
+            ?: throw IOException("Could not load ComicK updates. Check comick.dev in WebView and refresh.")
+        payload.parseAs<List<ComicKUpdate>>()
+    }
+
+    private suspend fun titleMetadata(url: HttpUrl): ComicKDetails? = catalogDocument(url, 5.seconds)?.parseAs<ComicKDetails>()
+
+    // Both public documents are served as JSON in the reader's WebView.
+    private suspend fun catalogDocument(url: HttpUrl, timeout: Duration): String? = runWebView<String?>(timeout = timeout) {
+        blockImages = true
+        val bridge = randomName()
+        jsBridge(bridge) { resolve(it.takeIf(String::isNotBlank)) }
+        onPageFinished { finished ->
+            val current = finished.toHttpUrlOrNull()
+            if (current == null || !current.isHttps || current.host != url.host || current.port != url.port ||
+                current.encodedPath.trimEnd('/') != url.encodedPath.trimEnd('/')
+            ) {
+                resolve(null)
+            } else {
+                evaluateJs(
+                    """
                             (() => {
                                 const raw = (document.querySelector('pre') || document.body)?.textContent?.trim() || '';
-                                window.$bridge.post(raw.startsWith('{') ? raw : '');
+                                window.$bridge.post(raw.startsWith('{') || raw.startsWith('[') ? raw : '');
                             })();
-                        """.trimIndent(),
-                    )
-                }
+                    """.trimIndent(),
+                )
             }
-            loadUrl(url.toString())
         }
-        return payload?.parseAs<ComicKDetails>()
+        loadUrl(url.toString())
     }
 
     private fun catalog() = ComicKCatalog(
@@ -139,7 +158,7 @@ abstract class ComicK :
             client.get(url, catalogHeaders(), cacheControl = CacheControl.FORCE_NETWORK).parseAs<List<ComicKTitle>>()
         },
         searchReader = { title ->
-            val url = baseUrl.toHttpUrl().newBuilder()
+            val url = comixUrl.toHttpUrl().newBuilder()
                 .addPathSegment("browse")
                 .addQueryParameter("q", title)
                 .addQueryParameter("sort", "relevance:desc")
@@ -193,15 +212,13 @@ abstract class ComicK :
             }
             response
         }
-        .rateLimit(2) { it.host == baseUrlHost || it.host == "api.comick.dev" }
+        .rateLimit(2) { it.host in COMIX_HOSTS || it.host == "api.comick.dev" }
         .rateLimit(2) { it.host == "komascans.com" }
         .rateLimit(3) { it.host == "api.mangadex.org" }
         .rateLimit(2) { it.host == "www.mangaread.org" }
         .rateLimit(2) { it.host == "en-thunderscans.com" }
         .rateLimit(2) { it.host.endsWith(".webtoons.com") }
         .rateLimit(5) { it.host !in SITE_HOSTS }
-
-    private val baseUrlHost get() = baseUrl.toHttpUrl().host
 
     // Comix blocks chapter-list paging that is too fast or evenly spaced
     private class RequestPacer(private val minGapMs: Long, private val maxGapMs: Long) {
@@ -285,7 +302,12 @@ abstract class ComicK :
         preferences.getBoolean(PREF_PUBLIC_CHART, true),
     )
 
-    override suspend fun getLatestUpdates(page: Int) = catalog().browse(page, latest = true)
+    override suspend fun getLatestUpdates(page: Int) = latest.page(
+        page,
+        preferences.contentRating(),
+        preferences.getString(PREF_LATEST_ORDER, "new") ?: "new",
+        preferences.getBoolean(PREF_ENGLISH_UPDATES, false),
+    )
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val keyword = query.trim()
@@ -431,14 +453,14 @@ abstract class ComicK :
     }
 
     override fun getChapterUrl(chapter: SChapter) = readers.forChapter(chapter)?.webUrl(chapter)
-        ?: "$baseUrl/${chapter.url}"
+        ?: "$comixUrl/${chapter.url}"
 
     private suspend fun getWebViewChapterList(
         manga: SManga,
         knownIds: List<Int>,
     ): ChapterList {
         val mangaId = manga.url.removePrefix("/").substringBefore('-')
-        val payload = chapterRefreshQueue.load("$baseUrl/title/$mangaId".toHttpUrl()) { address ->
+        val payload = chapterRefreshQueue.load("$comixUrl/title/$mangaId".toHttpUrl()) { address ->
             val resume = if (knownIds.isEmpty()) readChapterListResume(mangaId) else null
             runInWebView(
                 url = address.toString(),
@@ -532,9 +554,13 @@ abstract class ComicK :
     }
 
     private fun buildPages(pages: ChapterPages): List<Page> {
-        val base = pages.baseUrl.trimEnd('/')
+        val base = pages.baseUrl.trimEnd('/').ifEmpty { comixUrl }
         return pages.items.mapIndexed { index, img ->
-            val full = (if (img.url.startsWith("http")) img.url else "$base/${img.url.trimStart('/')}").toHttpUrl()
+            val full = when {
+                img.url.startsWith("http") -> img.url
+                img.url.startsWith("//") -> "https:${img.url}"
+                else -> "$base/${img.url.trimStart('/')}"
+            }.toHttpUrl()
             // V3 pages need the query flag so the server returns grid-scramble headers
             val isV3 = img.s == 1 || "v3" in full.queryParameterNames
             val url = full.newBuilder().apply {
@@ -566,6 +592,7 @@ abstract class ComicK :
         // -1 before data starts, 0 for an unpaged request, otherwise the requested list page.
         val requestedPage = AtomicInteger(-1)
         val (bridgeName, errorBridgeName, passPayloadName, rejectName, progressName) = List(5) { randomName() }
+        val siteOrigin = url.toHttpUrl().run { "$scheme://$host" }
         return runWebView(timeout = Duration.INFINITE) {
             val timeoutDeadline = AtomicLong(Long.MAX_VALUE)
             val canRetry = AtomicBoolean(chapterList)
@@ -581,7 +608,7 @@ abstract class ComicK :
                     canRetry.set(false)
                 }
                 if (requestUrl.encodedPath == WAF_CHALLENGE_PATH && isHtmlRequest(request.requestHeaders)) {
-                    reject(Exception("Open $baseUrl in WebView to complete verification, then refresh."))
+                    reject(Exception("Open $siteOrigin in WebView to complete verification, then refresh."))
                     return@interceptRequest emptyResponse
                 }
                 val isData = isDataRequest?.invoke(requestUrl) == true
@@ -595,15 +622,8 @@ abstract class ComicK :
                 if (isData) {
                     timeoutDeadline.set(System.nanoTime() + waitSeconds.seconds.inWholeNanoseconds)
                 }
-                val allowed = requestUrl.host == baseUrlHost ||
-                    requestUrl.host.endsWith(".$baseUrlHost") ||
-                    requestUrl.host == "comix.li" ||
-                    requestUrl.host.endsWith(".comix.li") ||
-                    requestUrl.host == "comix.to" ||
-                    requestUrl.host.endsWith(".comix.to") ||
-                    requestUrl.host == "comix.ws" ||
-                    requestUrl.host.endsWith(".comix.ws") ||
-                    requestUrl.host == "challenges.cloudflare.com"
+                val allowed = requestUrl.host == "challenges.cloudflare.com" ||
+                    COMIX_HOSTS.any { requestUrl.host == it || requestUrl.host.endsWith(".$it") }
                 if (allowed) null else emptyResponse
             }
 
@@ -618,7 +638,6 @@ abstract class ComicK :
                     it.toIntOrNull()?.let(requestedPage::set)
                 }
             }
-            val siteOrigin = url.toHttpUrl().run { "$scheme://$host" }
             // Refuse the site's first-tap ad window
             withNativeWebView { it.settings.setSupportMultipleWindows(true) }
 
@@ -652,7 +671,7 @@ abstract class ComicK :
                 ${pageScript(passPayloadName, rejectName, progressName)}
                 })();
             """.trimIndent()
-            val origins = setOf(siteOrigin, "https://comix.li")
+            val origins = COMIX_ORIGINS + siteOrigin
             injectAtDocumentStart(bootstrapScript, origins)
             if (chapterList) {
                 // Starting after the site has already loaded misses the request client.
@@ -704,6 +723,24 @@ abstract class ComicK :
         pathSegments[4] == "chapters"
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        comixMirrors.setupPreferenceScreen(screen)
+
+        ListPreference(screen.context).apply {
+            key = PREF_LATEST_ORDER
+            title = "Latest order"
+            summary = "ComicK Updates · %s"
+            entries = arrayOf("New", "Hot")
+            entryValues = arrayOf("new", "hot")
+            setDefaultValue("new")
+        }.let(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_ENGLISH_UPDATES
+            title = "English updates only"
+            summary = "Limit Latest to English uploads. When off, show all languages like ComicK’s public feed. Reading sites still return English chapters."
+            setDefaultValue(false)
+        }.let(screen::addPreference)
+
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_PUBLIC_CHART
             title = "Match ComicK’s public Popular chart"
@@ -741,12 +778,16 @@ abstract class ComicK :
     private fun SharedPreferences.contentRating() = getString(PREF_CONTENT_RATING, DEFAULT_CONTENT_RATING) ?: DEFAULT_CONTENT_RATING
 
     companion object {
+        private const val PREF_LATEST_ORDER = "comicKLatestOrder"
+        private const val PREF_ENGLISH_UPDATES = "comicKEnglishUpdates"
         private const val PREF_PUBLIC_CHART = "comicKPublicChart"
         private const val PREF_CONTENT_RATING = "pref_content_rating"
         private const val PREF_INCREMENTAL = "comick_incremental_releases"
         private const val DEFAULT_CONTENT_RATING = "suggestive"
         private const val SITE_PREF = "comick_reader_"
         private const val COMIX_IMAGE = "comix-image"
+        private val COMIX_ORIGINS = linkedSetOf("https://comix.li", "https://comix.ws")
+        private val COMIX_HOSTS = COMIX_ORIGINS.map { it.toHttpUrl().host } + "comix.to"
         private val SITE_HOSTS = setOf(
             "api.mangadex.org",
             "www.mangaread.org",

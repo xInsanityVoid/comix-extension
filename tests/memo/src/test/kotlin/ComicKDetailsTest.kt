@@ -74,7 +74,7 @@ class ComicKDetailsTest {
         val chapter = SChapter.create().apply { url = "title/20m22-series/1-chapter-1" }
         val catalog = ComicKCatalog("suggestive", { listOf(search) }, { emptyList() }, { _, _ -> listOf(chapter) },
             requestDetails = { extra++; json.decodeFromString<ComicKDetails>(payload) })
-        val original = search.toManga(chart = true)
+        val original = search.toManga(summary = true)
         val update = catalog.update(original, listOf(chapter), false, true)
         assertEquals(0, extra)
         assertEquals(JsonPrimitive("20m22"), update.manga.memo["comicKComixId"])

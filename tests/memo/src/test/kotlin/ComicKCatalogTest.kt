@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.comickreader
 
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.serialization.Serializable
@@ -124,14 +125,17 @@ class ComicKCatalogTest {
         assertEquals(listOf("safe", "suggestive"), query.queryParameterValues("content_rating"))
     }
 
-    @Test fun `latest and default filter search use distinct sorts and only full pages continue`() {
+    @Test fun `uploaded remains a catalog filter and only full search pages continue`() {
         val calls = mutableListOf<HttpUrl>()
         val source = catalog(request = {
             calls.add(it)
             if (it.queryParameter("page") == "1") List(25) { gallery.catalog } else listOf(gallery.catalog)
         })
         assertTrue(runSuspend { source.browse(1) }.hasNextPage)
-        assertFalse(runSuspend { source.browse(2, latest = true) }.hasNextPage)
+        val filters = ComicKFilters.list()
+        val sort = filters.single { it.name == "Sort by" } as Filter.Select<*>
+        sort.state = sort.values.indexOf("Latest chapter")
+        assertFalse(runSuspend { source.browse(2, filters = filters) }.hasNextPage)
         assertEquals(listOf("user_follow_count", "uploaded"), calls.map { it.queryParameter("sort") })
         assertEquals(listOf("1", "2"), calls.map { it.queryParameter("page") })
     }

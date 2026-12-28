@@ -6,19 +6,14 @@ plugins {
 
 keiyoushi {
     name = "ComicK"
-    versionCode = 5
+    versionCode = 6
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
     source {
         id = 3988227398973477160L
         lang = "en"
-        baseUrl {
-            mirrors(
-                "https://comix.li",
-                "https://comix.ws",
-            )
-        }
+        baseUrl = "https://comick.dev"
     }
 
     deeplink {
